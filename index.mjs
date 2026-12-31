@@ -1467,7 +1467,7 @@ const CHECKIN_LOCK_STALE_MS = 15 * 60 * 1000
 async function withCheckinLock(cookie, fn) {
   const file = join(STATE_DIR, `lingxi-checkin-${identityOf(cookie)}`)
   if (!acquireStateLock(file, CHECKIN_LOCK_STALE_MS, 0)) {
-    return { outcome: "failed", message: "该账号签到/任务进行中，请稍候再试", signIn: "kept" }
+    return { outcome: "inactive", message: "该账号签到/任务进行中，请稍候再试", signIn: "kept", until: new Date(Date.now() + 5 * 60 * 1000).toISOString() }
   }
   try { return await fn() } finally { releaseStateLock(file, true) }
 }
@@ -2621,7 +2621,7 @@ function claimDeniedInfo(cookie) {
 // v37：与手动签到/24h 补领共用账号锁，防止多个入口同时 claim。
 async function tryRecoverCredits(cookie, base = BASE) {
   const result = await withCheckinLock(cookie, () => tryRecoverCreditsLocked(cookie, base))
-  if (result?.outcome === "failed" && result?.bonus === undefined) {
+  if ((result?.outcome === "failed" || result?.outcome === "inactive") && result?.bonus === undefined) {
     return { bonus: 0, denied: false, message: "该账号签到/任务进行中，本次跳过自动补领" }
   }
   return result
@@ -2823,6 +2823,39 @@ function riskRemainingMin(cookie) {
   loadRiskState()
   const until = riskUntil.get(identityOf(cookie)) || 0
   return until > Date.now() ? Math.max(1, Math.round((until - Date.now()) / 60000)) : 0
+}
+
+// 纯本地风控冷却截止读取：不走 isRisky 的复检放行与余额读取副作用，0 次上游请求。
+function riskCooldownUntilMs(cookie) {
+  try { loadRiskState() } catch {}
+  return Number(riskUntil.get(identityOf(cookie)) || 0) || 0
+}
+
+// 付费/消耗智点任务统一门禁：风控冷却、领奖受限台账、智点余额任一不满足即拒绝。
+async function checkPaidTaskAllowed(cookie, base = BASE) {
+  try {
+    if (riskCooldownUntilMs(cookie) > Date.now() || isRisky(cookie)) {
+      return { ok: false, reason: "risk", note: "账号处于风控冷却期，跳过付费任务" }
+    }
+  } catch {}
+  try {
+    const blockedInfo = claimBlockedInfo(cookie)
+    const deniedKeys = claimDeniedKeys(cookie)
+    if (blockedInfo || (deniedKeys && deniedKeys.size > 0)) {
+      return { ok: false, reason: "claim-blocked", note: "账号领奖权限受限（403 台账），为避免白烧智点跳过付费任务" }
+    }
+  } catch {}
+  try { if (isExhausted(cookie)) return { ok: false, reason: "no-credit", note: "账号智点休整中，跳过付费任务" } } catch {}
+  let bal = peekBalance(cookie)
+  if (bal === null) {
+    try { bal = await balanceTotal(cookie, base || BASE) } catch { bal = null }
+    if (bal !== null && Number.isFinite(Number(bal))) balanceCache.set(identityOf(cookie), { at: Date.now(), value: Number(bal) })
+  }
+  const minBal = Math.max(1, Number(process.env.MAGPIE_LINGXI_MIN_TASK_BALANCE || 20) || 20)
+  if (bal === null || Number(bal) < minBal) {
+    return { ok: false, reason: "no-credit", note: `账号智点不足（当前 ${bal === null ? "读不到" : Number(bal)}，需至少 ${minBal}），跳过付费任务`, balance: bal }
+  }
+  return { ok: true, balance: Number(bal) }
 }
 
 // v18：自动调度换号后，宿主用量日志和面板都把请求记在**原账号**名下。
@@ -3159,6 +3192,7 @@ async function postJson(url, cookie, base, body, signal, extra = {}) {
     const hint = response.status === 401 ? "（WPS 登录态已失效，请重新粘贴 Cookie）" : ""
     const error = new Error(`WPS 灵犀上游返回 ${response.status}${hint}${detail ? `：${detail}` : ""}`)
     error.status = response.status
+    if (response.status === 429) { const ra = response.headers.get("retry-after"); if (ra) error.retryAfter = ra }
     if (upstreamCode) error.upstreamCode = upstreamCode
     if (isAuditError(payload)) error.code = "audit_blocked"
     if (isQuotaExhaustedText(detail)) error.code = "insufficient_quota"
@@ -3681,6 +3715,7 @@ async function requestAgent(cookie, run, payload, signal, clientType) {
     try { payload = JSON.parse(text) } catch { payload = { message: text } }
     const upstreamCode = upstreamErrorCode(payload)
     if (upstreamCode) error.upstreamCode = upstreamCode
+    if (response.status === 429) { const ra = response.headers.get("retry-after"); if (ra) error.retryAfter = ra }
     if (isAuditError(payload)) error.code = "audit_blocked"
     if (isQuotaExhaustedText(text)) error.code = "insufficient_quota"
     if (isPermissionDenied(error)) invalidateRun(run)
@@ -4702,6 +4737,8 @@ function taskConversationResponseError(text) {
 }
 
 async function runTaskConversation(cookie, base, { clientType, sessionMode, currentMode, text } = {}) {
+  const gate = await checkPaidTaskAllowed(cookie, base || BASE)
+  if (!gate.ok) return { ok: false, blocked: true, reason: gate.reason, detail: gate.note }
   await throttleChat(cookie) // v27：任务对话与 chat 共用同账号最小间隔节流
   const model = await pickTaskModel(cookie, base)
   const body = {
@@ -5115,11 +5152,13 @@ async function completeGrowthPlan(cookie, base, { allowActions = false, force = 
     })()
     let gpClaimStopped = false
     const gpDay = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10)
-    if (expertTask && expertTask.status === "incomplete" && allowActions && !gpClaimBlocked && !isRisky(cookie)) {
+    if (expertTask && expertTask.status === "incomplete" && allowActions && !gpClaimBlocked && !isRisky(cookie) && riskCooldownUntilMs(cookie) <= Date.now()) {
       const day = gpDay
       const mapKey = `${identityOf(cookie)}|gp-expert:${day}`
       const last = gpAttemptPersistGet(mapKey) || 0
       if (force || Date.now() - last > GP_EXPERT_COOLDOWN_MS) {
+        const gpGate = await checkPaidTaskAllowed(cookie, base)
+        if (!gpGate.ok) { notes.push(`成长计划·专家对话跳过（${gpGate.note}）`); gp = (await listGrowthPlan(cookie, base)) || gp } else {
         gpExpertAttemptAt.set(mapKey, Date.now())
         const r = await runTaskConversation(cookie, base, {
           clientType: "lingxi_claw",
@@ -5135,6 +5174,7 @@ async function completeGrowthPlan(cookie, base, { allowActions = false, force = 
           notes.push(`专家对话未完成（${String(r?.detail || "").slice(0, 40)}）`)
         }
         gp = (await listGrowthPlan(cookie, base)) || gp
+        }
       }
     }
 
@@ -5171,7 +5211,7 @@ async function completeGrowthPlan(cookie, base, { allowActions = false, force = 
 
     // 1.6) 技能体验任务 try_lingxi_skill（免费 WS deep-research 通道，0 智点也可翻转并领 +100）
     const skillTask = gp.tasks.find((t) => t.task_key === "try_lingxi_skill")
-    if (skillTask && skillTask.status === "incomplete" && allowActions && !gpClaimBlocked && !isRisky(cookie)) {
+    if (skillTask && skillTask.status === "incomplete" && allowActions && !gpClaimBlocked && !isRisky(cookie) && riskCooldownUntilMs(cookie) <= Date.now()) {
       const day = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10)
       const skKey = `${identityOf(cookie)}|skill:${day}`
       const lastSk = gpAttemptPersistGet(skKey) || 0
@@ -5294,12 +5334,12 @@ async function completeOneTimeTasks(cookie, base, tasks, opts = {}) {
   const prepareTask = (key, label) => {
     if (claimOnly) return false
     // local patch: lingxi full closure & anti-link pack v5 — never run paid task actions on an account in PermissionDenied risk-rest (even on force)
-    if (isRisky(cookie)) {
+    if (isRisky(cookie) || riskCooldownUntilMs(cookie) > Date.now()) {
       msg.push(label + "：账号风控休整中，本次只领不花，跳过消耗性任务保护账号")
       return false
     }
-    if (claimBlockedInfo(cookie) && !forceTasks) {
-      msg.push(label + "：领奖权限被上游限制，跳过消耗性任务")
+    if (claimBlockedInfo(cookie) || claimDeniedKeys(cookie).size > 0) {
+      msg.push(label + "：领奖权限被上游限制，跳过消耗性任务（防烧智点）")
       return false
     }
     if (!forceTasks && taskAttemptCooling(cookie, key)) {
@@ -5347,6 +5387,8 @@ async function completeOneTimeTasks(cookie, base, tasks, opts = {}) {
   if (paced && orderedActions.length) await humanReaction()
   for (const action of orderedActions) {
     if (!prepareTask(action.key, action.label)) continue
+    const gate = await checkPaidTaskAllowed(cookie, base)
+    if (!gate.ok) { msg.push(`${action.label}：${gate.note}`); continue }
     if (executed > 0) await humanPause()
     const r = await action.run()
     if (r?.ok) actionSucceeded.add(action.key)
@@ -5688,21 +5730,44 @@ const OB_MIN = 60 * 1000
 const OB_HOUR = 60 * OB_MIN
 
 // local patch: onboarding v2 — host check-in settle + real stage verification
-function obNextDayUntil() {
-  const n = new Date()
-  return new Date(n.getFullYear(), n.getMonth(), n.getDate() + 1, 0, 5 + Math.floor(Math.random() * 40), 0, 0).getTime()
+// 所有「北京次日 00:xx」一律按 UTC+8 计算，不依赖宿主机本地时区；固定种子/哈希派生偏移，进程重启不漂移。
+function beijingNextDayMs(hour, min, jitterMaxMin = 0, seedStr = "") {
+  const shifted = new Date(Date.now() + 8 * 3600e3)
+  let jitter = 0
+  if (jitterMaxMin > 0) {
+    if (seedStr) {
+      const h = createHash("sha256").update(seedStr).digest().readUInt32BE(0)
+      jitter = h % (jitterMaxMin + 1)
+    } else jitter = Math.floor(Math.random() * (jitterMaxMin + 1))
+  }
+  const mins = Number(hour) * 60 + Number(min) + jitter
+  return Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate() + 1, 0, 0, 0) - 8 * 3600e3 + mins * 60e3
 }
-function obWithUntil(r) {
+function obNextDayUntil(seedStr = "") {
+  return new Date(beijingNextDayMs(0, 5, 40, seedStr)).toISOString()
+}
+function obWithUntil(r, cookieHint = "") {
   try { /* lingxi enhancement pack v3 (skill free channel + credit-zero fallback + claim-block aware onboarding) */
-    if (!r || typeof r !== "object" || r.until !== undefined || /进行中/.test(String(r.message || ""))) return r
+    if (!r || typeof r !== "object") return r
+    if (/进行中/.test(String(r.message || ""))) {
+      if (!r.until) r.until = new Date(Date.now() + 5 * 60 * 1000).toISOString()
+      return r
+    }
     // 登录态失效 (signIn === "expired") 不给次日 until：允许后台/手动尽快重新检测或重登后立即恢复
     if (r.signIn === "expired") return r
-    // 明确「今日已签到 / 已领完 / 上游已结算今日奖励」或「403 无权限领取」给次日 00:05–00:45 错峰重问，避免后台每 30 分钟空刷
+    if (r.until !== undefined && r.until !== null && r.until !== "") {
+      const t = typeof r.until === "number" ? r.until : Date.parse(r.until)
+      if (Number.isFinite(t) && t > Date.now()) {
+        if (typeof r.until !== "string") r.until = new Date(t).toISOString()
+        return r
+      }
+    }
     const oc = String(r.outcome || "")
     const msg = String(r.message || "")
-    const settled403 = oc === "failed" && /403|无权限/.test(msg) && !/异常|网络|timeout|失败\(WPS/i.test(msg)
+    const settled403 = (oc === "failed" || oc === "ineligible") && /403|无权限|权益受限/.test(msg) && !/异常|网络|timeout|失败\(WPS/i.test(msg)
     const settledToday = oc === "done" || oc === "claimed" || oc === "inactive" || oc === "ineligible" || settled403
-    if (settledToday) r.until = obNextDayUntil()
+    if (settledToday) r.until = obNextDayUntil(cookieHint || msg.slice(0, 40))
+    else r.until = new Date(Date.now() + 60 * 60 * 1000).toISOString()
   } catch {}
   return r
 }
@@ -5715,18 +5780,14 @@ const obRand = (min, max) => min + Math.random() * (max - min)
 const obSkew = (min, max, power = 1.65) => min + (max - min) * (Math.random() ** power)
 
 function obAdjustQuiet(ts) {
-  const d = new Date(ts)
-  const mins = d.getHours() * 60 + d.getMinutes()
-  if (mins >= 30 && mins < 450) {
-    const b = new Date(d); b.setHours(7, 30, 0, 0)
-    return b.getTime() + obRand(0, 140) * OB_MIN
-  }
-  if (mins >= 23 * 60 + 40 || mins < 30) {
-    const b = new Date(d)
-    if (mins < 30) b.setDate(b.getDate() - 1)
-    b.setDate(b.getDate() + 1)
-    b.setHours(7, 30, 0, 0)
-    return b.getTime() + obRand(0, 140) * OB_MIN
+  // 按北京时间判定夜间静默 23:40–07:30；顺延起点写入随机 07:30–09:50 区间。
+  const bj = new Date(Number(ts) + 8 * 3600e3)
+  const mins = bj.getUTCHours() * 60 + bj.getUTCMinutes()
+  if ((mins >= 30 && mins < 450) || mins >= 23 * 60 + 40 || mins < 30) {
+    const dayBaseUtc = Date.UTC(bj.getUTCFullYear(), bj.getUTCMonth(), bj.getUTCDate(), 0, 0, 0) - 8 * 3600e3
+    const nextDayOffset = mins >= 23 * 60 + 40 || mins < 30 ? 24 * 3600e3 : 0
+    const seedStr = `${ts}:${Math.random()}`
+    return dayBaseUtc + nextDayOffset + (7 * 60 + 30) * 60e3 + (mins >= 30 && mins < 450 ? Math.floor(Math.random() * 141) : createHash("sha256").update(seedStr).digest().readUInt32BE(0) % 141) * 60e3
   }
   return ts
 }
@@ -5898,6 +5959,17 @@ async function obThrowTasksUnavailable(cookie, base) {
   throw Object.assign(new Error("任务列表读取失败，稍后重试"), { status: 0 })
 }
 async function obRunStageInner(cookie, base, stageKey) {
+  // 本地风控/领奖受限短路：阶段准备阶段 0 请求直接拒绝，绝不带着受限画像打上游。
+  if (riskCooldownUntilMs(cookie) > Date.now()) {
+    throw Object.assign(new Error("账号处于风控冷却期，阶段跳过"), { status: 403, retryable: false })
+  }
+  if (stageKey === "client" || stageKey === "expert" || stageKey === "group" || stageKey === "growth") {
+    const gate = await checkPaidTaskAllowed(cookie, base)
+    if (!gate.ok) {
+      const status = gate.reason === "no-credit" ? 402 : 403
+      throw Object.assign(new Error(`${stageKey} 阶段跳过：${gate.note}`), { status, retryable: false, creditShortage: gate.reason === "no-credit" })
+    }
+  }
   if (stageKey === "daily") {
     const tasks = await listTasks(cookie, base)
     if (!Array.isArray(tasks)) await obThrowTasksUnavailable(cookie, base)
@@ -5910,7 +5982,8 @@ async function obRunStageInner(cookie, base, stageKey) {
     } catch (e) {
       const msg = String(e?.message || e || "")
       if (Number(e?.status) === 403 || /PermissionDenied|无权限/i.test(msg)) {
-        return "每日签到上游拒绝（403 无权限），本阶段跳过（不影响其他任务）"
+        noteClaimDenied(cookie, "daily_check_in", e)
+        return "每日签到上游拒绝（403 无权限），已记入本地台账，本阶段跳过"
       }
       throw e
     }
@@ -5953,7 +6026,7 @@ async function obRunStageInner(cookie, base, stageKey) {
 
 async function obRunStage(cookie, base, stageKey) {
   const r = await withCheckinLock(cookie, () => obRunStageInner(cookie, base, stageKey))
-  if (r && r.outcome === "failed" && !r.bonus && !String(r.message || "").includes("完成")) {
+  if (r && (r.outcome === "failed" || r.outcome === "inactive") && !r.bonus && !String(r.message || "").includes("完成")) {
     if (/进行中/.test(String(r.message || ""))) return { ok: false, deferred: true, note: r.message }
     return { ok: false, deferred: false, note: String(r.message || "阶段未确认") }
   }
@@ -6222,10 +6295,52 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
       async checkin(getAuth, options = {}) {
         const auth = await getAuth()
         const cookie = resolveCookie(auth)
-        if (!cookie) return obWithUntil({ outcome: "failed", message: "未配置 WPS Cookie，无法签到", signIn: "expired" })
+        if (!cookie) return { outcome: "failed", message: "未配置 WPS Cookie，无法签到", signIn: "expired" }
+        const explicitManualOptIn = options?.forceTasks === true || options?.allowTaskActions === true || options?.bypassCooldown === true
+
+        // local patch: v1.0.3 本地风控/领奖受限短路 —— 在任何 fetch（含 GET /tasks）之前拦截。
+        // 仍处风控冷却或今日（北京日）已被 403 拒领的账号，直接本地返回 ineligible 灰点，0 次上游请求。
+        try {
+          const cdUntil = riskCooldownUntilMs(cookie)
+          if (cdUntil > Date.now()) {
+            return obWithUntil({
+              outcome: "ineligible",
+              until: new Date(Math.max(cdUntil, Date.now() + 60e3)).toISOString(),
+              signIn: "kept",
+              message: "该账号处于上游风控/权益受限保护期（避免反复请求加重风控），暂缓每日签到；成长任务继续按节流保护跳过",
+            }, cookie)
+          }
+          if (!explicitManualOptIn || riskCooldownUntilMs(cookie) > Date.now()) {
+            const deniedKeysNow = claimDeniedKeys(cookie)
+            const blockInfo = claimBlockedInfo(cookie)
+            const nowBj = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 10)
+            const deniedToday = deniedKeysNow.has("daily_check_in") || (blockInfo && new Date(blockInfo.at + 8 * 3600e3).toISOString().slice(0, 10) === nowBj)
+            // 台账即使略早于今日（如 07:27 被拒、now 08:00 仍在 6h 冷却内），claimDeniedKeys 也已判活跃。
+            if (deniedToday || (deniedKeysNow.has("daily_check_in") && !explicitManualOptIn)) {
+              return obWithUntil({
+                outcome: "ineligible",
+                until: obNextDayUntil(cookie),
+                signIn: "kept",
+                message: "该账号处于上游风控/权益受限保护期（避免反复请求加重风控），暂缓每日签到；成长任务继续按节流保护跳过",
+              }, cookie)
+            }
+          }
+        } catch {}
 
         // v30：同一账号的签到/任务串行（含跨进程），防止双按钮/定时器/CLI 并发双跑。
         return withCheckinLock(cookie, async () => {
+        // 拿锁后再做一次 0-fetch 短路，挡住排队期间另一进程刚写入的 403/风控标记。
+        try {
+          if (!explicitManualOptIn && claimDeniedKeys(cookie).has("daily_check_in")) {
+            return obWithUntil({ outcome: "ineligible", until: obNextDayUntil(cookie), signIn: "kept",
+              message: "该账号处于上游风控/权益受限保护期（避免反复请求加重风控），暂缓每日签到；成长任务继续按节流保护跳过" }, cookie)
+          }
+          const cd2 = riskCooldownUntilMs(cookie)
+          if (cd2 > Date.now()) {
+            return obWithUntil({ outcome: "ineligible", until: new Date(cd2).toISOString(), signIn: "kept",
+              message: "该账号处于上游风控/权益受限保护期（避免反复请求加重风控），暂缓每日签到；成长任务继续按节流保护跳过" }, cookie)
+          }
+        } catch {}
         try {
           const base = resolveBase(auth)
           // v19：本次尝试之前是否已知这个号领不到。必须在任何 noteClaimDenied 之前取，
@@ -6257,9 +6372,10 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
           if (!daily) {
             outcome = { outcome: "done", message: "上游未返回每日签到项" }
           } else if (daily.status === "claimed") {
-            // v6：上游说今天已领，但不核对余额就会让面板显示「已签到」而账户实际是 0。
+            // 签到奖励是智点（实测 50/100/150/200 随机档位）；上游确认已领即视为今日 done。
+            // 当前余额 0 只说明智点已被对话/成长任务消耗或尚未入账，不再写成「未到账」吓人的红点提示。
             outcome = before !== null && before <= 0
-              ? { outcome: "done", message: "今日签到已领，但账户智点为 0（奖励可能已用完或未到账）", ...(streak ? { streak } : {}) }
+              ? { outcome: "done", message: `今日已签到${streak ? `（连续 ${streak} 天）` : ""}；签到奖励为智点，当前智点余额 0（已用于对话/任务消耗）`, ...(streak ? { streak } : {}) }
               : { outcome: "done", message: "今日已签到", ...(streak ? { streak } : {}) }
           } else {
             let claim
@@ -6274,12 +6390,22 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
               // （v9 已实测客户端身份头同样 403，那是空头承诺）。
               const firstEver = !blockedBefore
               if (noteClaimDenied(cookie, "daily_check_in", error) && error?.status === 403) {
-                // v29：删除「签到被拒就自动打开浏览器」的旧逻辑，不再弹浏览器窗口；只如实记录。
+                // v1.0.3：403 是账号级权益/领奖权限拒绝（非登录失效），写入本地冷却台账后返回 ineligible 灰点，
+                // 次日北京 00:20 错峰再探；不再标红点 failed，避免后台半小时一轮空刷 403 加重风控。
                 void firstEver
                 outcome = {
-                  outcome: "failed",
-                  message: "每日签到被上游拒绝（403 无权限）· 其他新手任务会继续单独处理",
+                  outcome: "ineligible",
+                  until: new Date(beijingNextDayMs(0, 20, 0)).toISOString(),
+                  signIn: "kept",
+                  message: "每日签到被上游拒绝（403 无权限），已进入本地保护期，次日错峰再试",
                   ...(streak ? { streak } : {}),
+                }
+              } else if (Number(error?.status) === 429) {
+                outcome = {
+                  outcome: "inactive",
+                  until: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+                  signIn: "kept",
+                  message: "每日签到触发上游频率限制（429），15 分钟后再试",
                 }
               } else {
                 throw error
@@ -6385,20 +6511,33 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
           // v6：只要领取成功就立刻让账号恢复可用（清缓存余额 + 清「已耗尽」标记 + 后台补读余额），
           // 否则签到后还会被旧缓存/旧休整卡住十几分钟；尚未入账时先短按住 15 秒，别白打上游。
           if (credited) noteCreditsChanged(cookie, base, undefined, pending ? 15 : 0)
-          return obWithUntil(outcome)
+          return obWithUntil(outcome, cookie)
         } catch (error) {
           if (error?.status === 401 && !error?.edgeRefusal) {
             const rec = await tryRecoverCookieFromLocal(cookie, base)
             if (rec) {
               return obWithUntil({
-                outcome: "failed",
+                outcome: "inactive",
+                until: new Date(Date.now() + 20 * 60 * 1000).toISOString(),
                 message: "原凭证曾被拒，已从本机灵犀客户端找回同账号有效凭证；请再点一次签到或刷新即可",
                 signIn: "kept",
-              })
+              }, cookie)
             }
-            return obWithUntil({ outcome: "failed", message: "WPS 登录态已失效，请重新登录", signIn: "expired" })
+            return { outcome: "failed", message: "WPS 登录态已失效，请重新登录", signIn: "expired" }
           }
-          return obWithUntil({ outcome: "failed", message: `签到异常: ${error.message}` })
+          if (Number(error?.status) === 403) {
+            bestEffortState("403 风控冷却记录", () => { loadRiskState(); const until = Date.now() + RISK_REST_S * 1000; riskUntil.set(identityOf(cookie), until); riskMarkedAt.set(identityOf(cookie), Date.now()); riskCleared.delete(identityOf(cookie)); saveRiskState() })
+            return obWithUntil({
+              outcome: "ineligible",
+              until: obNextDayUntil(cookie),
+              signIn: "kept",
+              message: "该账号处于上游风控/权益受限保护期（避免反复请求加重风控），暂缓每日签到；成长任务继续按节流保护跳过",
+            }, cookie)
+          }
+          if (Number(error?.status) === 429) {
+            return obWithUntil({ outcome: "inactive", until: new Date(Date.now() + 15 * 60 * 1000).toISOString(), signIn: "kept", message: "签到触发上游频率限制（429），15 分钟后重试" }, cookie)
+          }
+          return obWithUntil({ outcome: "failed", message: `签到异常: ${error.message}` }, cookie)
         }
         })
       },
@@ -6591,7 +6730,9 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
             const cookie = resolveCookie(auth)
             const signal = init.signal ?? (input instanceof Request ? input.signal : undefined)
             signal?.throwIfAborted()
-            const errorResponse = (message, status = 502, code = "upstream_error", accountCookie = cookie) => {
+            let lastRetryAfterHint = null
+            const errorResponse = (message, status = 502, code = "upstream_error", accountCookie = cookie, retryAfter = null) => {
+              if (retryAfter) lastRetryAfterHint = retryAfter
               const cookie = accountCookie // v37：备用账号的错误只能记到当前实际执行账号
               // v4：账号级风控 → 429+resets_at(3h)+Retry-After（raccoon 官方同款），
               // 宿主长时间休整该账号并路由到其他账号，不再反复撞墙加重画像。
@@ -6670,9 +6811,12 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
                   } }
                 )
               }
+              const retryAfterHeader = Number(status) === 429
+                ? String(lastRetryAfterHint || "60")
+                : undefined
               return new Response(
                 JSON.stringify({ error: { message, type: code === "insufficient_quota" ? "insufficient_quota" : code === "rate_limit_error" ? "rate_limit_error" : "upstream_error", code } }),
-                { status, headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": signInHeaderFor(status), ...(status === 429 ? { "Retry-After": "60" } : {}) } }
+                { status, headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": signInHeaderFor(status), ...(retryAfterHeader ? { "Retry-After": retryAfterHeader } : {}) } }
               )
             }
 
@@ -6730,6 +6874,7 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
               }
             } catch (error) {
               signal?.throwIfAborted()
+              lastRetryAfterHint = error?.retryAfter || lastRetryAfterHint
               return errorResponse(error?.message || String(error), chatErrorStatus(error), chatErrorCode(error))
             }
           },
@@ -6985,6 +7130,8 @@ export const _internal = {
   tryRecoverCredits, // v27：批2 回归需要直接驱动补领
   taskDoneKeys,
   isRisky,
+  checkPaidTaskAllowed,
+  obWithUntil,
   purgeServedByUid,
   markRisk,
   riskRemainingMin,
