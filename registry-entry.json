@@ -1,0 +1,11 @@
+{
+  "package": "magpie-plugin-wps-lingxi",
+  "name": "WPS 灵犀",
+  "providers": [
+    "wps-lingxi"
+  ],
+  "summary": {
+    "en": "Signs in to WPS Lingxi and exposes its agent runtime as OpenAI-compatible models with daily check-in, credit balance and human-paced auto onboarding.",
+    "zh": "登录 WPS 灵犀并提供 OpenAI 兼容模型，支持真人节奏自动新手任务与成长计划、防关联设备指纹、独立账号浏览器、每日签到和智点查询。"
+  }
+}
