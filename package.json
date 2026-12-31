@@ -1,0 +1,17 @@
+{
+  "name": "magpie-plugin-wps-lingxi",
+  "version": "1.0.0",
+  "description": "WPS 灵犀 Magpie 插件（真人节奏自动任务、防关联防风控、自动签到与成长计划）",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": "./index.mjs",
+  "license": "MIT",
+  "keywords": [
+    "magpie-plugin",
+    "wps",
+    "lingxi"
+  ],
+  "dependencies": {
+    "ws": "8.23.0"
+  }
+}
