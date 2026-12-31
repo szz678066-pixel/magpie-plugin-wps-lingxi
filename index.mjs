@@ -4,7 +4,7 @@
 
 import { createServer } from "node:http"
 import { createDecipheriv, createHash } from "node:crypto"
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { homedir, tmpdir, userInfo } from "node:os"
 import { exec, execFileSync, spawn } from "node:child_process"
@@ -3421,9 +3421,77 @@ function flattenTextContent(messages) {
   })
 }
 
+// v1.0.4 角色序列归一化（根治串台根因）：
+// Anthropic 协议里的 <system-reminder>（Output Style / hook 提示 / 背景通知）转成 OpenAI Chat 后变成大量夹在中间的
+// role:"system" 消息，甚至成为最后一条消息（如 "Concise output style is active..."）。
+// 灵犀 agent-runtime 是 Agent 会话运行时而非纯 Chat API，遇到「末尾是 system 指令、中间多段 system 角色」会把末条
+// system 指令当成当前提问去即兴作答（实测冒出康熙/鳌拜、曹操谋士、ChatGPT/Codex 等与编程任务完全无关的长篇问答）。
+// 修复规则（对齐 Anthropic 原生语义）：
+//   1. 开头连续的 system/developer 合并为唯一一条 leading system；
+//   2. 其余非首位的 system/developer 一律改写为 role:"user"，文本内容包进 <system-reminder> 标签；
+//   3. 相邻同角色（user/assistant 纯文本）合并不强制，但确保末尾若为非工具调用的 assistant 时补一条 user 接续指令。
+function normalizeLingxiMessages(messages) {
+  if (!Array.isArray(messages) || !messages.length) return messages
+  const out = []
+  let leadingDone = false
+  const textOfContent = (c) => {
+    if (typeof c === "string") return c
+    if (Array.isArray(c)) return c.map((p) => (p && typeof p.text === "string" ? p.text : "")).filter(Boolean).join("\n")
+    return ""
+  }
+  for (const raw of messages) {
+    if (!raw || typeof raw !== "object") continue
+    const role = raw.role
+    if (role === "system" || role === "developer") {
+      if (!leadingDone && out.length === 0) {
+        out.push({ role: "system", content: raw.content })
+        // keep subsequent contiguous leading system as separate entries until first non-system, handled below
+        continue
+      }
+      // check if all preceding are still leading system (no user/assistant/tool yet)
+      const onlyLeadingSystem = out.every((m) => m.role === "system")
+      if (onlyLeadingSystem) {
+        // merge consecutive leading system blocks into one system message to avoid multiple system roles
+        const prevText = textOfContent(out[0].content)
+        const curText = textOfContent(raw.content)
+        out[0] = { ...out[0], content: prevText ? `${prevText}\n\n${curText}` : curText }
+        continue
+      }
+      const t = textOfContent(raw.content)
+      const wrapped = t ? `<system-reminder>\n${t}\n</system-reminder>` : "<system-reminder>请继续完成当前任务。</system-reminder>"
+      out.push({ ...raw, role: "user", content: wrapped })
+      continue
+    }
+    leadingDone = true
+    out.push(raw)
+  }
+  // Also normalize any non-leading system that slipped in via out[0] only merge edge cases
+  let seenNonSystem = false
+  const cleaned = []
+  for (const m of out) {
+    if (m.role === "system") {
+      if (!seenNonSystem) { cleaned.push(m); continue }
+      const t = textOfContent(m.content)
+      cleaned.push({ role: "user", content: `<system-reminder>\n${t}\n</system-reminder>` })
+      continue
+    }
+    seenNonSystem = true
+    cleaned.push(m)
+  }
+  // Ensure the last turn is a user (or tool) turn, never assistant/system
+  const last = cleaned[cleaned.length - 1]
+  if (last && last.role === "assistant") {
+    const hasToolCalls = Array.isArray(last.tool_calls) && last.tool_calls.length > 0
+    if (!hasToolCalls) {
+      cleaned.push({ role: "user", content: "请根据以上上下文与工具结果继续回答。" })
+    }
+  }
+  return cleaned
+}
+
 function buildAgentBody(body, model) {
   const { tools } = filterTools(body.tools)
-  const out = { stream: true, model, messages: flattenTextContent(Array.isArray(body.messages) ? body.messages : []) }
+  const out = { stream: true, model, messages: normalizeLingxiMessages(flattenTextContent(Array.isArray(body.messages) ? body.messages : [])) }
   if (typeof body.parallel_tool_calls === "boolean") out.parallel_tool_calls = body.parallel_tool_calls
   if (tools.length) {
     out.tools = tools
@@ -3492,6 +3560,10 @@ class LingxiTranslator {
     this.emittedBody = false
     this.finishReason = ""
     this.usage = null
+    this.externalId = ""
+    this.firstModel = ""
+    this.foreignFrames = 0
+    this.ignoredIndexFrames = 0
   }
   frame(value) { return `data: ${JSON.stringify(value)}\n\n` }
   delta(delta) {
@@ -3547,6 +3619,7 @@ class LingxiTranslator {
     this.consumeFrame(frame, out)
   }
   consumeFrame(frame, out) {
+    if (this.guardAborted) return
     if (frame?.error && typeof frame.error === "object") frame = { ...frame, ...frame.error }
     if (isAuditError(frame)) {
       this.finished = true
@@ -3584,8 +3657,42 @@ class LingxiTranslator {
       }
       return
     }
+    // v1.0.4 流归属校验：上游每帧带 external_id（首帧可空），同一流只允许一个非空 external_id / model；
+    // 一旦混入其他请求的外来帧立即中止，绝不拼接进正文。
+    if (frame && typeof frame === "object") {
+      let foreignReason = ""
+      if (typeof frame.external_id === "string" && frame.external_id.trim()) {
+        const eid = frame.external_id.trim()
+        if (!this.externalId) this.externalId = eid
+        else if (this.externalId !== eid) foreignReason = "external_id_mismatch"
+      }
+      if (!foreignReason && typeof frame.model === "string" && frame.model.trim()) {
+        const fm = frame.model.trim()
+        if (!this.firstModel) this.firstModel = fm
+        else if (this.firstModel !== fm && (this.externalId || this.externalId === "")) foreignReason = "model_mismatch"
+      }
+      if (foreignReason) {
+        this.foreignFrames += 1
+        this.guardAborted = true
+        this.finished = true
+        logStreamGuard("foreign_frame_blocked", {
+          reason: foreignReason, expectedExternalId: this.externalId, gotExternalId: String(frame.external_id || ""),
+          expectedModel: this.firstModel, gotModel: String(frame.model || ""), emittedBody: this.emittedBody,
+        })
+        throw makeStreamPollutedError(foreignReason)
+      }
+    }
     const choices = Array.isArray(frame?.choices) ? frame.choices : []
     for (const choice of choices) {
+      // 只接受候选 0；忽略非 0 index 的其他候选流
+      const choiceIndex = Number.isInteger(choice?.index) ? choice.index : 0
+      if (choiceIndex !== 0) {
+        this.ignoredIndexFrames += 1
+        if (this.ignoredIndexFrames === 1) {
+          logStreamGuard("nonzero_choice_index_ignored", { index: choiceIndex, externalId: this.externalId })
+        }
+        continue
+      }
       const text = typeof choice?.text === "string" ? choice.text : ""
       const reasoning = typeof choice?.reasoning_content === "string" ? choice.reasoning_content : ""
       const calls = Array.isArray(choice?.tool_calls) ? choice.tool_calls : []
@@ -3692,6 +3799,9 @@ function withResponseIdleTimeout(body, ms = CHAT_IDLE_TIMEOUT_MS) {
 }
 
 async function requestAgent(cookie, run, payload, signal, clientType) {
+  // v1.0.4：同一账号在途推理流串行许可（防上游高并发跨流拼接）。
+  const releasePermit = await acquireAccountStreamSlot(identityOf(cookie), signal)
+  await throttleChat(cookie, signal).catch((err) => { releasePermit(); throw err })
   const linked = linkedTimeoutSignal(signal, CHAT_HEADER_TIMEOUT_MS)
   let response
   try {
@@ -3705,8 +3815,12 @@ async function requestAgent(cookie, run, payload, signal, clientType) {
       body: JSON.stringify(payload),
       signal: linked.signal,
     })
+  } catch (err) {
+    releasePermit()
+    throw err
   } finally { linked.done() }
   if (!response.ok) {
+    releasePermit()
     const text = await response.text().catch(() => "")
     const error = new Error(`WPS 灵犀上游返回 ${response.status}${text ? `：${text.slice(0, 200)}` : ""}`)
     error.status = response.status
@@ -3721,8 +3835,9 @@ async function requestAgent(cookie, run, payload, signal, clientType) {
     if (isPermissionDenied(error)) invalidateRun(run)
     throw error
   }
-  if (!response.body) throw new Error("WPS 灵犀上游没有返回响应体")
-  return response
+  if (!response.body) { releasePermit(); throw new Error("WPS 灵犀上游没有返回响应体") }
+  const detachedBody = detachUpstreamBodyWithPermit(response.body, releasePermit)
+  return new Response(detachedBody, { status: response.status, statusText: response.statusText, headers: response.headers })
 }
 
 // 审核拦截和明确的 InvalidArgument 保留请求级 400；PermissionDenied 保留 403。
@@ -4138,6 +4253,152 @@ async function coworkWebChat({ cookie, base, body, stream, requestedModel, signa
 // v4：同账号 chat 最小间隔节流，降低高频机器人画像（MAGPIE_LINGXI_CHAT_MIN_INTERVAL_MS，0 关闭）
 const CHAT_MIN_INTERVAL_MS = Math.max(0, Number(process.env.MAGPIE_LINGXI_CHAT_MIN_INTERVAL_MS ?? 1500) || 0)
 const lastChatAt = new Map()
+// ── v1.0.4 流隔离与串台防护（local patch: lingxi stream isolation & anti-crosstalk v1）──
+const STREAM_GUARD_LOG_FILE = join(STATE_DIR, "stream-guard.log")
+function logStreamGuard(kind, info = {}) {
+  try {
+    try {
+      if (existsSync(STREAM_GUARD_LOG_FILE) && statSync(STREAM_GUARD_LOG_FILE).size > 2 * 1024 * 1024) {
+        writeFileSync(STREAM_GUARD_LOG_FILE, "")
+      }
+    } catch {}
+    appendFileSync(STREAM_GUARD_LOG_FILE, JSON.stringify({ ts: new Date().toISOString(), kind, ...info }) + "\n", "utf8")
+  } catch {}
+}
+function makeStreamPollutedError(reason) {
+  const err = new Error("灵犀上游数据流异常，已拦截并保护会话，请重试")
+  err.status = 502
+  err.code = "lx_stream_guard"
+  err.guardReason = reason
+  return err
+}
+
+// 同一账号最多 N 条在途上游推理流（默认 1：灵犀上游在高并发同号流下会发生跨请求串流拼接）。
+const ACCOUNT_STREAM_MAX = Math.max(1, Number(process.env.MAGPIE_LINGXI_CHAT_MAX_CONCURRENCY ?? 1) || 1)
+const ACCOUNT_STREAM_QUEUE_TIMEOUT_MS = Math.max(10000, Number(process.env.MAGPIE_LINGXI_STREAM_QUEUE_TIMEOUT_MS ?? 120000) || 120000)
+const accountStreamPools = new Map()
+function accountStreamPool(identity) {
+  let st = accountStreamPools.get(identity)
+  if (!st) { st = { active: 0, queue: [] }; accountStreamPools.set(identity, st) }
+  return st
+}
+function makeAccountRelease(st) {
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    st.active = Math.max(0, st.active - 1)
+    drainAccountStreamQueue(st)
+  }
+}
+function drainAccountStreamQueue(st) {
+  while (st.queue.length && st.active < ACCOUNT_STREAM_MAX) {
+    const item = st.queue.shift()
+    if (!item) continue
+    if (item.timer) clearTimeout(item.timer)
+    try { item.signal?.removeEventListener("abort", item.onAbort) } catch {}
+    if (item.signal?.aborted || item.expired) continue
+    st.active += 1
+    item.resolve()
+  }
+}
+async function acquireAccountStreamSlot(identity, signal) {
+  signal?.throwIfAborted()
+  const st = accountStreamPool(identity)
+  if (st.active < ACCOUNT_STREAM_MAX) {
+    st.active += 1
+    return makeAccountRelease(st)
+  }
+  await new Promise((resolve, reject) => {
+    const item = { resolve, reject, signal, onAbort: null, timer: null, expired: false }
+    item.onAbort = () => {
+      item.expired = true
+      const idx = st.queue.indexOf(item)
+      if (idx >= 0) st.queue.splice(idx, 1)
+      if (item.timer) clearTimeout(item.timer)
+      try { signal?.removeEventListener("abort", item.onAbort) } catch {}
+      reject(signal?.reason instanceof Error ? signal.reason : new Error("request aborted"))
+    }
+    if (signal) {
+      if (signal.aborted) { item.onAbort(); return }
+      signal.addEventListener("abort", item.onAbort, { once: true })
+    }
+    item.timer = setTimeout(() => {
+      item.expired = true
+      const idx = st.queue.indexOf(item)
+      if (idx >= 0) st.queue.splice(idx, 1)
+      try { signal?.removeEventListener("abort", item.onAbort) } catch {}
+      const err = new Error("灵犀账号排队等待超时，请稍后重试")
+      err.status = 503
+      reject(err)
+    }, ACCOUNT_STREAM_QUEUE_TIMEOUT_MS)
+    st.queue.push(item)
+  })
+  return makeAccountRelease(st)
+}
+
+// 后台泵：立即把上游响应流抽进本地独立队列并马上返回，客户端可并行 Promise.all 拿响应后再读（绝不死锁）。
+// 账号并发许可在「上游流 EOF / 异常 / 取消 / 缓冲超限」时释放，绝不因客户端晚读而悬挂上游连接。
+function detachUpstreamBodyWithPermit(body, release) {
+  const reader = body.getReader()
+  let released = false
+  const releaseOnce = () => {
+    if (released) return
+    released = true
+    try { release() } catch {}
+  }
+  let bufferedBytes = 0
+  const MAX_BUFFER_BYTES = 16 * 1024 * 1024
+  let cancelled = false
+  const stream = new ReadableStream({
+    async start(controller) {
+      try {
+        for (;;) {
+          if (cancelled) break
+          const { done, value } = await reader.read()
+          if (done) {
+            releaseOnce()
+            if (!cancelled) { try { controller.close() } catch {} }
+            return
+          }
+          if (value && value.byteLength) {
+            bufferedBytes += value.byteLength
+            if (bufferedBytes > MAX_BUFFER_BYTES) {
+              cancelled = true
+              try { await reader.cancel("stream buffer cap") } catch {}
+              releaseOnce()
+              try { controller.error(new Error("灵犀响应缓冲超限")) } catch {}
+              return
+            }
+            try { controller.enqueue(value) } catch {}
+          }
+        }
+      } catch (error) {
+        releaseOnce()
+        try { controller.error(error) } catch {}
+      }
+    },
+    cancel(reason) {
+      cancelled = true
+      releaseOnce()
+      return reader.cancel(reason).catch(() => {})
+    },
+  })
+  return stream
+}
+
+function ensureRunSingleFlight(cookie, key, model, title, signal, extra, runExtra, cache) {
+  if (!cache) return ensureRun(cookie, key, model, title, signal, extra, runExtra, cache)
+  const flightKey = `${key}|${model}`
+  const existing = ensureRunInflight.get(flightKey)
+  if (existing) return existing
+  const p = ensureRun(cookie, key, model, title, signal, extra, runExtra, cache)
+    .finally(() => { if (ensureRunInflight.get(flightKey) === p) ensureRunInflight.delete(flightKey) })
+  ensureRunInflight.set(flightKey, p)
+  return p
+}
+const ensureRunInflight = new Map()
+
 async function throttleChat(cookie, signal) {
   if (!CHAT_MIN_INTERVAL_MS) return
   const key = identityOf(cookie)
@@ -4147,7 +4408,7 @@ async function throttleChat(cookie, signal) {
   signal?.throwIfAborted()
 }
 
-async function agentChat({ cookie, body, stream, requestedModel, signal, errorResponse: baseErrorResponse, clientType, sessionMode, switched = false, tried = new Set(), attemptId = "" }) {
+async function agentChat({ cookie, body, stream, requestedModel, signal, errorResponse: baseErrorResponse, clientType, sessionMode, switched = false, tried = new Set(), attemptId = "", guardRetry = 0 }) {
   const currentAttemptId = attemptId || `${Date.now()}-${Math.random().toString(16).slice(2)}`
   const triedIdentities = new Set([...tried, identityOf(cookie)])
   const errorResponse = (message, status = 502, code = "upstream_error") => baseErrorResponse(message, status, code, cookie)
@@ -4168,7 +4429,7 @@ async function agentChat({ cookie, body, stream, requestedModel, signal, errorRe
   // （原来只有「额度耗尽」会换号，账号被风控时即使别的账号有额度也一直报 429。）
   if (!switched && isRisky(cookie)) {
     const alt = await pickUsableCookie(cookie, BASE, triedIdentities, currentAttemptId)
-    if (alt) return agentChat({ cookie: alt, body, stream, requestedModel, signal, errorResponse: baseErrorResponse, clientType, sessionMode, switched: true, tried: triedIdentities, attemptId: currentAttemptId })
+    if (alt) return agentChat({ cookie: alt, body, stream, requestedModel, signal, errorResponse: baseErrorResponse, clientType, sessionMode, switched: true, tried: triedIdentities, attemptId: currentAttemptId, guardRetry })
   }
   // v5：已确认智点耗尽的账号不再建 session/run（省一次上游拒绝），先只领不花地补额度。
   if (isExhausted(cookie)) {
@@ -4188,7 +4449,7 @@ async function agentChat({ cookie, body, stream, requestedModel, signal, errorRe
     if (!(balance > 0)) {
       // v7：本账号确实没额度了——自动改用同供应商下还有额度的账号。
       const alt = await pickUsableCookie(cookie, BASE, triedIdentities, currentAttemptId)
-      if (alt) return agentChat({ cookie: alt, body, stream, requestedModel, signal, errorResponse: baseErrorResponse, clientType, sessionMode, switched: true, tried: triedIdentities, attemptId: currentAttemptId })
+      if (alt) return agentChat({ cookie: alt, body, stream, requestedModel, signal, errorResponse: baseErrorResponse, clientType, sessionMode, switched: true, tried: triedIdentities, attemptId: currentAttemptId, guardRetry })
       return quotaResponse(cookie, BASE, "账号智点已耗尽")
     }
   } else if (!switched) {
@@ -4202,7 +4463,7 @@ async function agentChat({ cookie, body, stream, requestedModel, signal, errorRe
         return quotaRecoveredResponse(rec.message, 20)
       }
       const alt = await pickUsableCookie(cookie, BASE, triedIdentities, currentAttemptId)
-      if (alt) return agentChat({ cookie: alt, body, stream, requestedModel, signal, errorResponse: baseErrorResponse, clientType, sessionMode, switched: true, tried: triedIdentities, attemptId: currentAttemptId })
+      if (alt) return agentChat({ cookie: alt, body, stream, requestedModel, signal, errorResponse: baseErrorResponse, clientType, sessionMode, switched: true, tried: triedIdentities, attemptId: currentAttemptId, guardRetry })
     }
   }
   const { key, cache } = chatRunKey(cookie, requestedModel, clientType, sessionMode, requestBody)
@@ -4219,7 +4480,8 @@ async function agentChat({ cookie, body, stream, requestedModel, signal, errorRe
   let response
   let quotaRetried = false
   let staleRetried = false
-  const startRun = () => ensureRun(cookie, key, requestedModel, lastUserText(requestBody), signal, sessionExtra, runExtra, cache)
+  const effectiveKey = guardRetry > 0 ? `${key}|guardretry:${guardRetry}:${Date.now()}:${++uncachedRunSequence}` : key
+  const startRun = () => ensureRunSingleFlight(cookie, effectiveKey, requestedModel, lastUserText(requestBody), signal, sessionExtra, runExtra, cache)
   for (;;) {
     try {
       run = await startRun()
@@ -4239,7 +4501,7 @@ async function agentChat({ cookie, body, stream, requestedModel, signal, errorRe
         }
         // 真耗尽（或重试后仍失败）：先换一个还有额度的账号再试一次，都没有才报 429。
         const alt = await pickUsableCookie(cookie, BASE, triedIdentities, currentAttemptId)
-        if (alt) return agentChat({ cookie: alt, body, stream, requestedModel, signal, errorResponse: baseErrorResponse, clientType, sessionMode, switched: true, tried: triedIdentities, attemptId: currentAttemptId })
+        if (alt) return agentChat({ cookie: alt, body, stream, requestedModel, signal, errorResponse: baseErrorResponse, clientType, sessionMode, switched: true, tried: triedIdentities, attemptId: currentAttemptId, guardRetry })
         return quotaResponse(cookie, BASE, error.message)
       }
       // v5：复用同一个 run 追问会被上游 409 ResourceConflict 拒绝（实测，run 不可复用），
@@ -4254,7 +4516,7 @@ async function agentChat({ cookie, body, stream, requestedModel, signal, errorRe
       if (isPermissionDenied(error)) {
         markRisk(cookie)
         const alt = await pickUsableCookie(cookie, BASE, triedIdentities, currentAttemptId)
-        if (alt) return agentChat({ cookie: alt, body, stream, requestedModel, signal, errorResponse: baseErrorResponse, clientType, sessionMode, switched: true, tried: triedIdentities, attemptId: currentAttemptId })
+        if (alt) return agentChat({ cookie: alt, body, stream, requestedModel, signal, errorResponse: baseErrorResponse, clientType, sessionMode, switched: true, tried: triedIdentities, attemptId: currentAttemptId, guardRetry })
       }
       // v7.2：只有风控（PermissionDenied）需要改判——外层 errorResponse 绑定的是首选账号，
       // 直接抛会把备用账号的风控记到首选账号头上、误休整 3 小时。其余错误照原样上报，不掩盖真实原因。
@@ -4290,14 +4552,22 @@ async function agentChat({ cookie, body, stream, requestedModel, signal, errorRe
       if (chatErrorCode(error) === "insufficient_quota") {
         // v7：非流式还没吐出任何内容，可以整轮换一个还有额度的账号重试。
         const alt = await pickUsableCookie(cookie, BASE, triedIdentities, currentAttemptId)
-        if (alt) return agentChat({ cookie: alt, body, stream, requestedModel, signal, errorResponse: baseErrorResponse, clientType, sessionMode, switched: true, tried: triedIdentities, attemptId: currentAttemptId })
+        if (alt) return agentChat({ cookie: alt, body, stream, requestedModel, signal, errorResponse: baseErrorResponse, clientType, sessionMode, switched: true, tried: triedIdentities, attemptId: currentAttemptId, guardRetry })
         return quotaResponse(cookie, BASE, error.message)
       }
       if (isPermissionDenied(error)) {
         markRisk(cookie)
         const alt = await pickUsableCookie(cookie, BASE, triedIdentities, currentAttemptId)
-        if (alt) return agentChat({ cookie: alt, body, stream, requestedModel, signal, errorResponse: baseErrorResponse, clientType, sessionMode, switched: true, tried: triedIdentities, attemptId: currentAttemptId })
+        if (alt) return agentChat({ cookie: alt, body, stream, requestedModel, signal, errorResponse: baseErrorResponse, clientType, sessionMode, switched: true, tried: triedIdentities, attemptId: currentAttemptId, guardRetry })
         if (switched) return errorResponse(`备用账号被上游风控拒绝：${error.message}`, 429, "insufficient_quota")
+      }
+      if (error?.code === "lx_stream_guard") {
+        runs.delete(key)
+        logStreamGuard("nonstream_guard_retry", { guardRetry, emittedBody: false })
+        if (guardRetry < 1 && !signal?.aborted) {
+          return agentChat({ cookie, body, stream, requestedModel, signal, errorResponse: baseErrorResponse, clientType, sessionMode, switched, tried: triedIdentities, attemptId: `${currentAttemptId}-g${guardRetry + 1}`, guardRetry: guardRetry + 1 })
+        }
+        return errorResponse(error.message, 502, "upstream_error")
       }
       return errorResponse(error.message, chatErrorStatus(error), chatErrorCode(error))
     }
@@ -4309,6 +4579,35 @@ async function agentChat({ cookie, body, stream, requestedModel, signal, errorRe
   let streamSwitching = false
   const fail = async (controller, error) => {
     if (sawError || streamSwitching) return
+    if (error?.code === "lx_stream_guard") {
+      streamSwitching = true
+      runs.delete(key)
+      logStreamGuard("stream_guard_fail", { guardRetry, emittedBody: translator.emittedBody })
+      if (!translator.emittedBody && guardRetry < 1 && !signal?.aborted) {
+        try {
+          const next = await agentChat({ cookie, body, stream: true, requestedModel, signal, errorResponse: baseErrorResponse, clientType, sessionMode, switched, tried: triedIdentities, attemptId: `${currentAttemptId}-g${guardRetry + 1}`, guardRetry: guardRetry + 1 })
+          if (next?.status === 200 && next.body) {
+            const reader = next.body.getReader()
+            for (;;) {
+              const { done, value } = await reader.read()
+              if (done) break
+              controller.enqueue(value)
+            }
+            sawError = true
+            return
+          }
+        } catch (innerErr) {
+          error = innerErr
+        }
+      }
+      streamSwitching = false
+      if (sawError) return
+      sawError = true
+      const msg = "灵犀上游数据流异常，已拦截并保护会话，请重试"
+      try { controller.enqueue(encoder.encode(`data: ${JSON.stringify({ error: { message: msg, type: "upstream_error", code: "upstream_error" } })}\n\n`)) } catch {}
+      try { controller.close() } catch {}
+      return
+    }
     const errCode = chatErrorCode(error)
     // v15：上游 HTTP 200 之后在 SSE 里回错误帧的情况，以前只发一个 error 帧就结束，
     // 不换号（建 run / HTTP 阶段的额度与风控错误在上面的 for(;;) 里已经会换号）。
@@ -4319,7 +4618,7 @@ async function agentChat({ cookie, body, stream, requestedModel, signal, errorRe
         if (isPermissionDenied(error)) markRisk(cookie)
         const alt = await pickUsableCookie(cookie, BASE, triedIdentities, currentAttemptId)
         if (alt) {
-          const next = await agentChat({ cookie: alt, body, stream: true, requestedModel, signal, errorResponse: baseErrorResponse, clientType, sessionMode, switched: true, tried: triedIdentities, attemptId: currentAttemptId })
+          const next = await agentChat({ cookie: alt, body, stream: true, requestedModel, signal, errorResponse: baseErrorResponse, clientType, sessionMode, switched: true, tried: triedIdentities, attemptId: currentAttemptId, guardRetry })
           if (next?.status === 200 && next.body) {
             const reader = next.body.getReader()
             for (;;) {
