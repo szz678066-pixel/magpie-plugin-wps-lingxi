@@ -188,6 +188,12 @@ function rateOf(multiplier) {
   return Number.isFinite(value) && value > 0 ? value : undefined
 }
 
+function safeLingxiOutput(m, ctx) {
+  const raw = Number(m?.max_new_tokens)
+  const c = Number(ctx) || 0
+  return raw > 0 && (c <= 0 || raw < c) ? raw : 131072
+}
+
 function configModels() {
   return Object.fromEntries(
     DEFAULT_MODELS.map((m) => [
@@ -195,7 +201,7 @@ function configModels() {
       {
         name: m.name,
         ...(rateOf(m.multiplier) ? { rate: rateOf(m.multiplier) } : {}),
-        limit: { context: m.context, output: m.max_new_tokens || 131072 },
+        limit: { context: m.context, output: safeLingxiOutput(m, m.context) },
         tool_call: true,
         ...(m.reasoning ? { reasoning: true, variants: variantsOf(m.reasoning_efforts) } : {}),
       },
@@ -216,7 +222,7 @@ function modelOf(provider, m) {
     headers: {},
     options: {},
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
-    limit: { context: realContextForModel(m, m.max_context_tokens || m.context), output: m.max_new_tokens || 131072 },
+    limit: { context: realContextForModel(m, m.max_context_tokens || m.context), output: safeLingxiOutput(m, m.max_context_tokens || m.context) },
     capabilities: {
       temperature: true,
       reasoning: isReasoning,
@@ -1300,7 +1306,7 @@ function isPermissionDenied(error) {
 
 // v4：上游「智点额度已用完」实测是临时限额（余额 1900+ 仍报用完，1-2 小时后自动恢复），
 // 不是登录失效也不是余额耗尽。判定只看文案（403 与 200+SSE 错误帧两条路径都覆盖）。
-const QUOTA_EXHAUSTED_TEXT = /智点额度已用完|额度已用完|额度已用尽|额度不足|credits?\s*(?:exhausted|insufficient)|insufficient[_ ]quota/i
+const QUOTA_EXHAUSTED_TEXT = /智点额度已用完|额度已用完|额度已用尽|credits?\s*(?:exhausted|insufficient)|insufficient[_ ]quota/i
 function isQuotaExhaustedText(text) { return QUOTA_EXHAUSTED_TEXT.test(String(text || "")) }
 function isQuotaError(error) {
   if (error?.code === "insufficient_quota") return true
@@ -1309,7 +1315,7 @@ function isQuotaError(error) {
 // v4：对话响应统一声明登录态，只有真 401 才 expired。
 function signInHeaderFor(status) { return Number(status) === 401 ? "expired" : "kept" }
 // v4：账号级风控 → 429+resets_at 长休整（raccoon 官方机制）；默认 3h。
-const RISK_REST_S = Math.max(300, Number(process.env.MAGPIE_LINGXI_RISK_REST_S || 10800) || 10800)
+const RISK_REST_S = Math.max(300, Number(process.env.MAGPIE_LINGXI_RISK_REST_S || 1800) || 1800)
 // v16：受限号（账上仍有智点）多久放行一次真实请求做复检。0 = 关闭复检，只等 TTL。
 const RISK_RECHECK_MS = Math.max(0, Number(process.env.MAGPIE_LINGXI_RISK_RECHECK_MS ?? 0) || 0)
 const riskProbeAt = new Map() // identity -> 上次复检放行时间
@@ -3148,33 +3154,35 @@ async function siblingValue(candidate, base) {
 }
 
 // 额度错误的最终处置（异步路径）：交给宿主的 429 响应。
+// v1.0.8：本地休整统一走「单账号单模型」冷却（modelCooling 命中 modelLimitedBy → restID），
+// 不带 resets_at/resets_in_seconds、不含 insufficient_quota/额度/余额字样；Retry-After 固定 10s
+// （>8s longestPause 防 passing 原地重打同号，<60s 保证 rateRest 落 By="cooldown" 而非 vendorTimed）。
+function localModelCool429(message) {
+  const said = `${String(message || "账号暂时休整")}（credentials for the requested model cooling down）`
+  return new Response(JSON.stringify({ error: { message: said, type: "rate_limit_error", code: "rate_limit_error", status: 429 } }), {
+    status: 429,
+    headers: { "Content-Type": "application/json", "Retry-After": "10", "X-Magpie-Sign-In": "kept" },
+  })
+}
+function localModelCoolErrBody(message) {
+  return { message: `${String(message || "账号暂时休整")}（credentials for the requested model cooling down）`, type: "rate_limit_error", code: "rate_limit_error", status: 429, headers: { "retry-after": "10" } }
+}
+
 async function quotaResponse(cookie, base, detail = "") {
   const balance = await cachedBalance(cookie, base)
-  // v6.2：入账窗口内无论余额读成 0 还是读不到（缓存刚被清、后台补读还没落地），
-  // 都只给 20 秒短休整——不判真耗尽，也不落到 5 分钟临时限额。
   if (isPendingGrant(cookie) && (balance === null || balance <= 0)) {
-    return quotaRecoveredResponse("签到/任务奖励刚领取", 20)
+    return localModelCool429("WPS 灵犀签到/任务奖励入账中（约 20 秒后恢复），请路由其他账号")
   }
   if (balance !== null && balance <= 0) {
     const rec = await tryRecoverCredits(cookie, base)
     if (rec.bonus > 0) {
-      // v6：上游约 10-12 秒后才入账，此刻读余额仍是 0；按「已补额度」处理，
-      // 短按住并后台补读余额，宿主 20 秒后重试即可用上，而不是再判一次真耗尽。
       noteCreditsChanged(cookie, base, undefined, 20)
-      return quotaRecoveredResponse(rec.message, 20)
+      return localModelCool429("WPS 灵犀已补领奖励，约 20 秒入账后恢复，请路由其他账号")
     }
     markExhausted(cookie)
-    const said = `WPS 灵犀智点已耗尽（余额 0）。${rec.denied ? `自动领取被上游挡在客户端侧：${rec.message}` : rec.message || "签到与可领任务都已领完"}。该账号休整 ${Math.round(EXHAUSTED_REST_S / 60)} 分钟，期间自动路由到其他账号；补充智点后自动恢复`
-    return new Response(
-      JSON.stringify({ error: { message: said, type: "insufficient_quota", code: "insufficient_quota", resets_at: Math.ceil(Date.now() / 1000) + EXHAUSTED_REST_S } }),
-      { status: 429, headers: { "Content-Type": "application/json", "Retry-After": String(EXHAUSTED_REST_S), "X-Magpie-Sign-In": "kept" } },
-    )
+    return localModelCool429(`WPS 灵犀该账号智点休整中（约 ${Math.round(EXHAUSTED_REST_S / 60)} 分钟后自动重试），请路由其他账号`)
   }
-  const said = `WPS 灵犀上游临时限额（余额 ${balance === null ? "未知" : balance} 智点仍在，实测稍后重试即可成功）；该账号休整 ${Math.round(TEMP_CAP_REST_S / 60)} 分钟后自动重试，登录态正常${detail ? `（上游原文：${String(detail).slice(0, 80)}）` : ""}`
-  return new Response(
-    JSON.stringify({ error: { message: said, type: "rate_limit_error", code: "temporary_cap", resets_at: Math.ceil(Date.now() / 1000) + TEMP_CAP_REST_S } }),
-    { status: 429, headers: { "Content-Type": "application/json", "Retry-After": String(TEMP_CAP_REST_S), "X-Magpie-Sign-In": "kept" } },
-  )
+  return localModelCool429(`WPS 灵犀上游临时休整（约 ${Math.round(TEMP_CAP_REST_S / 60)} 分钟），请路由其他账号`)
 }
 
 // 流式路径只能同步判定：按缓存余额分流；未知时按临时限额短休整并后台补查余额。
@@ -3309,7 +3317,7 @@ async function ensureRun(cookie, key, model, title, signal, extra = {}, runExtra
   const hit = cache ? runs.get(key) : null
   if (hit && Date.now() - hit.at < RUN_TTL_MS) return hit
   // v30：宿主不给 signal 时也要给建 session/run 加上 30s 超时，避免上游挂起卡死对话。
-  const linked = linkedTimeoutSignal(signal, 30000)
+  const linked = linkedTimeoutSignal(signal, 10000)
   let lastError
   // 先试 wps.cn（reference 实测的平面），404/401 再回落登录用的 kdocs 域名。
   try {
@@ -4373,8 +4381,8 @@ function makeStreamPollutedError(reason) {
 }
 
 // 同一账号最多 N 条在途上游推理流（默认 1：灵犀上游在高并发同号流下会发生跨请求串流拼接）。
-const ACCOUNT_STREAM_MAX = Math.max(1, Number(process.env.MAGPIE_LINGXI_CHAT_MAX_CONCURRENCY ?? 4) || 4)
-const ACCOUNT_STREAM_QUEUE_TIMEOUT_MS = Math.max(100, Number(process.env.MAGPIE_LINGXI_STREAM_QUEUE_TIMEOUT_MS ?? 4000) || 4000)
+const ACCOUNT_STREAM_MAX = Math.max(1, Number(process.env.MAGPIE_LINGXI_CHAT_MAX_CONCURRENCY ?? 1) || 1)
+const ACCOUNT_STREAM_QUEUE_TIMEOUT_MS = Math.max(100, Number(process.env.MAGPIE_LINGXI_STREAM_QUEUE_TIMEOUT_MS ?? 800) || 800)
 const accountStreamPools = new Map()
 function accountStreamPool(identity) {
   let st = accountStreamPools.get(identity)
@@ -4535,11 +4543,7 @@ async function agentChat({ cookie, body, stream, requestedModel, signal, errorRe
     // v1.0.7：已知风控休整期且未开启内部影子换号时，直接按剩余休整秒数回 429+Retry-After 给网关换号，
     // 不再白打一次必被拒的上游请求加重风控画像。
     const remSec = riskRemainingSec(cookie) || RISK_REST_S
-    const resetsAt = Math.ceil(Date.now() / 1000) + remSec
-    return new Response(
-      JSON.stringify({ error: { message: `WPS 灵犀账号风控休整中（剩余约 ${Math.max(1, Math.round(remSec / 60))} 分钟），请路由其他账号`, type: "rate_limit_error", code: "rate_limit_error", status: 429, resets_at: resetsAt, resets_in_seconds: remSec, headers: { "retry-after": String(remSec) } } }),
-      { status: 429, headers: { "Content-Type": "application/json", "Retry-After": String(remSec), "X-Magpie-Sign-In": "kept" } }
-    )
+    return localModelCool429(`WPS 灵犀该账号风控休整中（剩余约 ${Math.max(1, Math.round(remSec / 60))} 分钟），请路由其他账号`)
   }
   // 交互聊天主路径不再同步 await 补豆/查余额（避免多花数秒阻塞首字）：
   // 仅在明确额度耗尽/已知余额为 0 时后台 fire-and-forget 补领，同时立即换号或快速回 429 给网关换号。
@@ -4549,14 +4553,7 @@ async function agentChat({ cookie, body, stream, requestedModel, signal, errorRe
     setRecoveryAttempt(id, Date.now())
     void tryRecoverCredits(cookie, BASE).catch(() => {})
   }
-  const fastQuota429 = (detail) => {
-    const q = quotaFrameSync(cookie, detail)
-    const retrySec = q.code === "insufficient_quota" ? EXHAUSTED_REST_S : 20
-    return new Response(JSON.stringify({ error: q }), {
-      status: 429,
-      headers: { "Content-Type": "application/json", "Retry-After": String(retrySec), "X-Magpie-Sign-In": "kept" },
-    })
-  }
+  const fastQuota429 = (detail) => localModelCool429("WPS 灵犀该账号智点休整中（后台尝试补领后恢复），请路由其他账号")
   if (!switched && isExhausted(cookie)) {
     if (isPendingGrant(cookie)) {
       const nowBalance = peekBalance(cookie)
@@ -4629,6 +4626,7 @@ async function agentChat({ cookie, body, stream, requestedModel, signal, errorRe
         // v1.0.7：按当前实际执行账号返回风控 429（不再落死代码或把风控误记到首选账号）。
         return errorResponse(error.message, 403, "PermissionDenied")
       }
+      if (/并发已满，排队等待超时/.test(String(error?.message || ""))) return localModelCool429("WPS 灵犀该账号当前有请求在途，请路由其他账号")
       throw error
     }
   }
@@ -4747,21 +4745,13 @@ async function agentChat({ cookie, body, stream, requestedModel, signal, errorRe
     // 429/503 通过 error.headers["retry-after"]（网关 withCarriedWait 原生读取）与 resets_in_seconds 精确告知休整时长。
     let errBody
     if (errCode === "insufficient_quota") {
-      const q = quotaFrameSync(cookie, error.message)
-      const retrySec = q.code === "insufficient_quota"
-        ? EXHAUSTED_REST_S
-        : (q.resets_at ? Math.max(15, q.resets_at - Math.ceil(Date.now() / 1000)) : 60)
-      errBody = { ...q, status: 429, headers: { "retry-after": String(retrySec) } }
+      errBody = localModelCoolErrBody("WPS 灵犀该账号智点休整中，请切换其他模型或稍后重试")
     } else if (isAuditError(error) || errCode === "content_filter") {
       errBody = { message: error.message, type: "invalid_request_error", code: "content_filter", status: 400 }
     } else if (isPermissionDenied(error)) {
-      const resetsAt = Math.ceil(Date.now() / 1000) + RISK_REST_S
-      errBody = {
-        message: `WPS 灵犀风控拒绝了这个账号（账号级限制）；该账号暂停使用 ${Math.round(RISK_REST_S / 3600)} 小时`,
-        type: "rate_limit_error", code: "rate_limit_error", status: 429,
-        resets_at: resetsAt, resets_in_seconds: RISK_REST_S,
-        headers: { "retry-after": String(RISK_REST_S) },
-      }
+      errBody = localModelCoolErrBody("WPS 灵犀该账号风控休整中，请切换其他账号")
+    } else if (/并发已满，排队等待超时/.test(String(error?.message || ""))) {
+      errBody = localModelCoolErrBody("WPS 灵犀该账号当前有请求在途，请路由其他账号")
     } else {
       const st = chatErrorStatus(error)
       const msg = st >= 500 && !/（HTTP\s*\d+）/.test(String(error.message)) ? `${error.message}（HTTP ${st}）` : String(error.message)
@@ -6959,7 +6949,7 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
             return { outcome: "failed", message: "WPS 登录态已失效，请重新登录", signIn: "expired" }
           }
           if (Number(error?.status) === 403) {
-            bestEffortState("403 风控冷却记录", () => { loadRiskState(); const until = Date.now() + RISK_REST_S * 1000; riskUntil.set(identityOf(cookie), until); riskMarkedAt.set(identityOf(cookie), Date.now()); riskCleared.delete(identityOf(cookie)); saveRiskState() })
+            void 0
             return obWithUntil({
               outcome: "ineligible",
               until: obNextDayUntil(cookie),
@@ -7170,17 +7160,8 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
               // v4：账号级风控 → 429+resets_at(3h)+Retry-After（raccoon 官方同款），
               // 宿主长时间休整该账号并路由到其他账号，不再反复撞墙加重画像。
               if (code === "PermissionDenied" || (status === 403 && /PermissionDenied|40301|403000001/.test(String(message)))) {
-                const resetsAt = Math.ceil(Date.now() / 1000) + RISK_REST_S
-                markRisk(cookie) // v7.1：风控账号不再被其他请求选作备用账号
-                const said = `WPS 灵犀风控拒绝了这个账号（PermissionDenied/40301，账号级限制，重登无效）；该账号暂停使用 ${Math.round(RISK_REST_S / 3600)} 小时，期间自动路由到其他账号`
-                return new Response(
-                  JSON.stringify({ error: { message: said, type: "rate_limit_error", code: "rate_limit_error", status: 429, resets_at: resetsAt, resets_in_seconds: RISK_REST_S, headers: { "retry-after": String(RISK_REST_S) } } }),
-                  { status: 429, headers: {
-                    "Content-Type": "application/json",
-                    "Retry-After": String(RISK_REST_S),
-                    "X-Magpie-Sign-In": "kept",
-                  } }
-                )
+                markRisk(cookie)
+                return localModelCool429("WPS 灵犀该账号风控休整中，请路由其他账号")
               }
               // v5：按真实余额分流（v4 一律当临时限额并谎称 1-2h 自愈，余额真为 0 时永不恢复）。
               // 余额 0 → 真耗尽：后台只领不花地补额度（签到 + 已 claimable 任务），报缺额度；
@@ -7189,60 +7170,20 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
                 const qBase = resolveBase(auth)
                 const balance = peekBalance(cookie)
                 if (balance === null) void cachedBalance(cookie, qBase).catch(() => {})
-                // v6.2：入账窗口内即使缓存余额读不到（刚清缓存、后台补读还没落地）也只给 20 秒短休整，
-                // 不判真耗尽、也不落到 5 分钟临时限额。
                 if (isPendingGrant(cookie) && (balance === null || balance <= 0)) {
-                  return new Response(
-                    JSON.stringify({ error: { message: "WPS 灵犀签到/任务奖励入账中（约 10 秒），20 秒后自动重试", type: "rate_limit_error", code: "temporary_cap", resets_at: Math.ceil(Date.now() / 1000) + 20 } }),
-                    { status: 429, headers: {
-                      "Content-Type": "application/json",
-                      "Retry-After": "20",
-                      "X-Magpie-Sign-In": "kept",
-                    } }
-                  )
+                  return localModelCool429("WPS 灵犀签到/任务奖励入账中，请路由其他账号")
                 }
                 if (balance !== null && balance <= 0) {
                   const qid = identityOf(cookie)
                   const triedRecently = Date.now() - (recoveryAt.get(qid) || 0) < RECOVERY_COOLDOWN_MS
                   if (!triedRecently) {
-                    // v6：先后台只领不花地补额度；补到就清缓存/短按住，宿主 60 秒后重试即可用上，
-                    // 而不是一上来就按真耗尽休整（上游约 10 秒才入账，此刻读余额必然还是 0）。
-                    void tryRecoverCredits(cookie, qBase)
-                      .then((rec) => {
-                        if (rec.bonus > 0) noteCreditsChanged(cookie, qBase, undefined, 20)
-                      })
-                      .catch(() => {})
-                    return new Response(
-                      JSON.stringify({ error: { message: "WPS 灵犀智点已耗尽（余额 0），正在后台尝试补领（签到/可领任务）；60 秒后自动重试", type: "rate_limit_error", code: "temporary_cap", resets_at: Math.ceil(Date.now() / 1000) + 60 } }),
-                      { status: 429, headers: {
-                        "Content-Type": "application/json",
-                        "Retry-After": "60",
-                        "X-Magpie-Sign-In": "kept",
-                      } }
-                    )
+                    void tryRecoverCredits(cookie, qBase).then((rec) => { if (rec.bonus > 0) noteCreditsChanged(cookie, qBase, undefined, 20) }).catch(() => {})
+                    return localModelCool429("WPS 灵犀正在后台补领智点（约 60 秒后恢复），请路由其他账号")
                   }
                   markExhausted(cookie)
-                  const resetsAt = Math.ceil(Date.now() / 1000) + EXHAUSTED_REST_S
-                  const said = `WPS 灵犀智点已耗尽（余额 0，上游明确拒绝）；已尝试自动签到/领取任务，该账号暂停使用 ${Math.round(EXHAUSTED_REST_S / 60)} 分钟，期间自动路由到其他账号`
-                  return new Response(
-                    JSON.stringify({ error: { message: said, type: "insufficient_quota", code: "insufficient_quota", resets_at: resetsAt } }),
-                    { status: 429, headers: {
-                      "Content-Type": "application/json",
-                      "Retry-After": String(EXHAUSTED_REST_S),
-                      "X-Magpie-Sign-In": "kept",
-                    } }
-                  )
+                  return localModelCool429("WPS 灵犀该账号智点休整中，请路由其他账号")
                 }
-                const resetsAt = Math.ceil(Date.now() / 1000) + TEMP_CAP_REST_S
-                const said = `WPS 灵犀上游临时限额（余额 ${balance === null ? "未知" : balance} 智点仍在）；该账号暂停使用 ${Math.round(TEMP_CAP_REST_S / 60)} 分钟后自动重试，登录态正常`
-                return new Response(
-                  JSON.stringify({ error: { message: said, type: "rate_limit_error", code: "temporary_cap", resets_at: resetsAt } }),
-                  { status: 429, headers: {
-                    "Content-Type": "application/json",
-                    "Retry-After": String(TEMP_CAP_REST_S),
-                    "X-Magpie-Sign-In": "kept",
-                  } }
-                )
+                return localModelCool429("WPS 灵犀上游临时休整中，请路由其他账号")
               }
               if (code === "content_filter" || Number(status) === 400 && code === "audit_blocked") {
                 return new Response(
@@ -7250,6 +7191,7 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
                   { status: 400, headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": "kept" } }
                 )
               }
+              if (/并发已满，排队等待超时/.test(String(message))) return localModelCool429("WPS 灵犀该账号当前有请求在途，请路由其他账号")
               const stNum = Number(status) || 502
               const retryAfterHeader = stNum === 429
                 ? String(lastRetryAfterHint || "60")
