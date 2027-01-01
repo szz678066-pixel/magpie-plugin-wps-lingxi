@@ -25,7 +25,7 @@ const COWORK_WS_PATH = "/api/aioffice/v1/cowork/sessions"
 const CLIENT_TYPE = "lingxi_claw"
 const CLIENT_LANG = "zh-CN"
 const RUN_TTL_MS = 60 * 60 * 1000
-const CHAT_HEADER_TIMEOUT_MS = Math.max(5000, Number(process.env.MAGPIE_LINGXI_CHAT_HEADER_TIMEOUT_MS ?? 180000) || 180000)
+const CHAT_HEADER_TIMEOUT_MS = Math.max(5000, Number(process.env.MAGPIE_LINGXI_CHAT_HEADER_TIMEOUT_MS ?? 25000) || 25000)
 const CHAT_IDLE_TIMEOUT_MS = Math.max(5000, Number(process.env.MAGPIE_LINGXI_CHAT_IDLE_TIMEOUT_MS ?? 180000) || 180000)
 const COOKIE_VALIDATION_LEASE_MS = 360 * 24 * 60 * 60 * 1000
 
@@ -1311,7 +1311,7 @@ function signInHeaderFor(status) { return Number(status) === 401 ? "expired" : "
 // v4：账号级风控 → 429+resets_at 长休整（raccoon 官方机制）；默认 3h。
 const RISK_REST_S = Math.max(300, Number(process.env.MAGPIE_LINGXI_RISK_REST_S || 10800) || 10800)
 // v16：受限号（账上仍有智点）多久放行一次真实请求做复检。0 = 关闭复检，只等 TTL。
-const RISK_RECHECK_MS = Math.max(0, Number(process.env.MAGPIE_LINGXI_RISK_RECHECK_MS ?? 600000) || 0)
+const RISK_RECHECK_MS = Math.max(0, Number(process.env.MAGPIE_LINGXI_RISK_RECHECK_MS ?? 0) || 0)
 const riskProbeAt = new Map() // identity -> 上次复检放行时间
 // v4：额度临时限额 → 429+resets_at 短休整，默认 1h 后宿主自动重试；0=退回纯 402。
 const QUOTA_REST_S = Math.max(0, Number(process.env.MAGPIE_LINGXI_QUOTA_REST_S ?? 3600) || 0)
@@ -2800,6 +2800,8 @@ function loadRiskState() {
     if ((riskUntil.get(id) || 0) >= until) continue
     riskUntil.set(id, until)
     riskMarkedAt.set(id, markedAt)
+    const probeAt = Number(v?.probeAt) || 0
+    if (probeAt > (riskProbeAt.get(id) || 0)) riskProbeAt.set(id, probeAt)
   }
 }
 
@@ -2821,9 +2823,13 @@ function saveRiskStateUnlocked() {
   for (const [id, v] of Object.entries(disk)) {
     const until = Number(v?.until) || 0
     const markedAt = Number(v?.at) || 0
-    if (until > now && !riskUntil.has(id) && (!riskCleared.has(id) || markedAt > riskCleared.get(id))) out[id] = { at: markedAt, until }
+    const probeAt = Number(v?.probeAt) || 0
+    if (until > now && !riskUntil.has(id) && (!riskCleared.has(id) || markedAt > riskCleared.get(id))) out[id] = { at: markedAt, until, ...(probeAt ? { probeAt } : {}) }
   }
-  for (const [id, until] of riskUntil) if (until > now) out[id] = { at: riskMarkedAt.get(id) || now, until }
+  for (const [id, until] of riskUntil) if (until > now) {
+    const probeAt = riskProbeAt.get(id) || Number(disk[id]?.probeAt) || 0
+    out[id] = { at: riskMarkedAt.get(id) || now, until, ...(probeAt ? { probeAt } : {}) }
+  }
   persistStateJson(RISK_STATE_FILE, out)
 }
 
@@ -2858,9 +2864,15 @@ function isRisky(cookie) {
   if (bal === null) { void cachedBalance(cookie, BASE).catch(() => {}); return true }
   if (RISK_RECHECK_MS > 0 && Date.now() - last >= RISK_RECHECK_MS && bal !== 0) {
     riskProbeAt.set(id, Date.now())
+    saveRiskState() // v1.0.7：复检放行时间持久化，宿主重载后不再全部受限号同时重发烧智点
     return false
   }
   return true
+}
+function riskRemainingSec(cookie) {
+  loadRiskState()
+  const until = riskUntil.get(identityOf(cookie)) || 0
+  return until > Date.now() ? Math.max(30, Math.ceil((until - Date.now()) / 1000)) : 0
 }
 function riskRemainingMin(cookie) {
   loadRiskState()
@@ -3064,6 +3076,9 @@ function takeLease(id) {
 }
 
 async function pickUsableCookie(cookie, base = BASE, tried = new Set(), attemptId = "") {
+  // v1.0.7：默认不在插件内部「影子换号」——影子换号会让网关 providerAccount/粘性/休整
+  // 记在原号头上，流量全压单一首选号且每跳重建 run 重复烧智点。交还网关按真实账号调度。
+  if (process.env.MAGPIE_LINGXI_INNER_SWITCH !== "1") return null
   if (process.env.MAGPIE_LINGXI_NO_AUTOSCHEDULE === "1") return null
   const seen = new Set([...tried, identityOf(cookie)])
   const pool = []
@@ -3211,7 +3226,7 @@ function isInvalidArgument(error) {
 
 function chatErrorCode(error) {
   if (["invalid_request", "unsupported_request", "tool_call_protocol_error", "context_length_exceeded"].includes(error?.code)) return error.code
-  if (isAuditError(error)) return "audit_blocked"
+  if (isAuditError(error)) return "content_filter"
   if (isQuotaError(error)) return "insufficient_quota"
   if (isPermissionDenied(error)) return error.upstreamCode
   if (isInvalidArgument(error)) return error.upstreamCode
@@ -3237,7 +3252,7 @@ async function postJson(url, cookie, base, body, signal, extra = {}) {
     error.status = response.status
     if (response.status === 429) { const ra = response.headers.get("retry-after"); if (ra) error.retryAfter = ra }
     if (upstreamCode) error.upstreamCode = upstreamCode
-    if (isAuditError(payload)) error.code = "audit_blocked"
+    if (isAuditError(payload)) { error.code = "content_filter"; error.status = 400 }
     if (isQuotaExhaustedText(detail)) error.code = "insufficient_quota"
     throw error
   }
@@ -3245,7 +3260,7 @@ async function postJson(url, cookie, base, body, signal, extra = {}) {
   if (envelope) {
     const error = new Error(`WPS 灵犀上游返回错误：${envelope}`)
     error.status = response.status
-    if (isAuditError(payload)) error.code = "audit_blocked"
+    if (isAuditError(payload)) { error.code = "content_filter"; error.status = 400 }
     throw error
   }
   return payload
@@ -3684,11 +3699,13 @@ class LingxiTranslator {
     if (frame?.error && typeof frame.error === "object") frame = { ...frame, ...frame.error }
     if (isAuditError(frame)) {
       this.finished = true
-      const error = new Error(`灵犀上游返回 AuditFailed：${textOfPayload(frame) || "内容被审核拦截"}`)
-      error.code = "audit_blocked"
+      const error = new Error(`灵犀上游返回 AuditFailed（HTTP 400）：${textOfPayload(frame) || "内容被审核拦截"}`)
+      error.status = 400
+      error.code = "content_filter"
       throw error
     }
-    const code = typeof frame?.code === "string" ? frame.code : ""
+    const rawCode = frame?.code !== undefined && frame?.code !== null && frame?.code !== "" ? frame.code : (frame?.v7code ?? "")
+    const code = String(rawCode || "")
     if (code && code.toLowerCase() !== "success") {
       this.finished = true
       const detail = textOfPayload(frame) || "上游错误"
@@ -3697,9 +3714,14 @@ class LingxiTranslator {
       if (isQuotaExhaustedText(detail)) {
         error.status = 403
         error.code = "insufficient_quota"
-      } else if (code.toLowerCase() === "permissiondenied" || /无权限|40301|403000001/.test(detail)) {
+      } else if (code.toLowerCase() === "permissiondenied" || code === "40301" || code === "403000001") {
+        // v1.0.7：只认明确错误码，不再用 /无权限/ 泛匹配（普通模型无权限错误曾被误判全号风控 3h）。
         error.status = 403
         error.upstreamCode = "PermissionDenied"
+      } else if (code.toLowerCase() === "aierror" || /AI服务异常|服务繁忙|稍后重试/.test(detail)) {
+        // v1.0.7：AIError 等临时上游服务异常标 503，让网关按单号短暂退避而非裸 502。
+        error.status = 503
+        error.message = `${error.message}（HTTP 503）`
       }
       throw error
     }
@@ -3904,7 +3926,7 @@ async function requestAgent(cookie, run, payload, signal, clientType, { backgrou
     const upstreamCode = upstreamErrorCode(payload)
     if (upstreamCode) error.upstreamCode = upstreamCode
     if (response.status === 429) { const ra = response.headers.get("retry-after"); if (ra) error.retryAfter = ra }
-    if (isAuditError(payload)) error.code = "audit_blocked"
+    if (isAuditError(payload)) { error.code = "content_filter"; error.status = 400 }
     if (isQuotaExhaustedText(text)) error.code = "insufficient_quota"
     if (isPermissionDenied(error)) invalidateRun(run)
     throw error
@@ -3932,6 +3954,7 @@ function chatErrorStatus(error) {
   if (status === 404) return 404
   if (status === 400 || status === 422) return 400
   if (status === 429) return 429
+  if (/AIError|AI服务异常/i.test(text)) return 503
   return status >= 500 ? status : 502
 }
 
@@ -4431,7 +4454,7 @@ function detachUpstreamBodyWithPermit(body, release) {
     async start(controller) {
       try {
         for (;;) {
-          if (cancelled) break
+          if (cancelled) { try { await reader.cancel("downstream cancelled") } catch {} break }
           const { done, value } = await reader.read()
           if (done) {
             releaseOnce()
@@ -4509,6 +4532,14 @@ async function agentChat({ cookie, body, stream, requestedModel, signal, errorRe
   if (!switched && isRisky(cookie)) {
     const alt = await pickUsableCookie(cookie, BASE, triedIdentities, currentAttemptId)
     if (alt) return agentChat({ cookie: alt, body, stream, requestedModel, signal, errorResponse: baseErrorResponse, clientType, sessionMode, switched: true, tried: triedIdentities, attemptId: currentAttemptId, guardRetry })
+    // v1.0.7：已知风控休整期且未开启内部影子换号时，直接按剩余休整秒数回 429+Retry-After 给网关换号，
+    // 不再白打一次必被拒的上游请求加重风控画像。
+    const remSec = riskRemainingSec(cookie) || RISK_REST_S
+    const resetsAt = Math.ceil(Date.now() / 1000) + remSec
+    return new Response(
+      JSON.stringify({ error: { message: `WPS 灵犀账号风控休整中（剩余约 ${Math.max(1, Math.round(remSec / 60))} 分钟），请路由其他账号`, type: "rate_limit_error", code: "rate_limit_error", status: 429, resets_at: resetsAt, resets_in_seconds: remSec, headers: { "retry-after": String(remSec) } } }),
+      { status: 429, headers: { "Content-Type": "application/json", "Retry-After": String(remSec), "X-Magpie-Sign-In": "kept" } }
+    )
   }
   // 交互聊天主路径不再同步 await 补豆/查余额（避免多花数秒阻塞首字）：
   // 仅在明确额度耗尽/已知余额为 0 时后台 fire-and-forget 补领，同时立即换号或快速回 429 给网关换号。
@@ -4526,7 +4557,7 @@ async function agentChat({ cookie, body, stream, requestedModel, signal, errorRe
       headers: { "Content-Type": "application/json", "Retry-After": String(retrySec), "X-Magpie-Sign-In": "kept" },
     })
   }
-  if (isExhausted(cookie)) {
+  if (!switched && isExhausted(cookie)) {
     if (isPendingGrant(cookie)) {
       const nowBalance = peekBalance(cookie)
       if (nowBalance === null || nowBalance <= 0) return quotaRecoveredResponse("签到/任务奖励刚领取", 20)
@@ -4595,11 +4626,8 @@ async function agentChat({ cookie, body, stream, requestedModel, signal, errorRe
         markRisk(cookie)
         const alt = await pickUsableCookie(cookie, BASE, triedIdentities, currentAttemptId)
         if (alt) return agentChat({ cookie: alt, body, stream, requestedModel, signal, errorResponse: baseErrorResponse, clientType, sessionMode, switched: true, tried: triedIdentities, attemptId: currentAttemptId, guardRetry })
-      }
-      // v7.2：只有风控（PermissionDenied）需要改判——外层 errorResponse 绑定的是首选账号，
-      // 直接抛会把备用账号的风控记到首选账号头上、误休整 3 小时。其余错误照原样上报，不掩盖真实原因。
-      if (switched && isPermissionDenied(error)) {
-        return errorResponse(`备用账号被上游风控拒绝：${error.message}`, 429, "insufficient_quota")
+        // v1.0.7：按当前实际执行账号返回风控 429（不再落死代码或把风控误记到首选账号）。
+        return errorResponse(error.message, 403, "PermissionDenied")
       }
       throw error
     }
@@ -4639,7 +4667,7 @@ async function agentChat({ cookie, body, stream, requestedModel, signal, errorRe
         markRisk(cookie)
         const alt = await pickUsableCookie(cookie, BASE, triedIdentities, currentAttemptId)
         if (alt) return agentChat({ cookie: alt, body, stream, requestedModel, signal, errorResponse: baseErrorResponse, clientType, sessionMode, switched: true, tried: triedIdentities, attemptId: currentAttemptId, guardRetry })
-        if (switched) return errorResponse(`备用账号被上游风控拒绝：${error.message}`, 429, "insufficient_quota")
+        return errorResponse(error.message, 403, "PermissionDenied")
       }
       if (error?.code === "lx_stream_guard") {
         runs.delete(key)
@@ -4684,7 +4712,7 @@ async function agentChat({ cookie, body, stream, requestedModel, signal, errorRe
       if (sawError) return
       sawError = true
       const msg = "灵犀上游数据流异常，已拦截并保护会话，请重试"
-      try { controller.enqueue(encoder.encode(`data: ${JSON.stringify({ error: { message: msg, type: "upstream_error", code: "upstream_error" } })}\n\n`)) } catch {}
+      try { controller.enqueue(encoder.encode(`data: ${JSON.stringify({ error: { message: `${msg}（HTTP 502）`, type: "upstream_error", code: "upstream_error", status: 502 } })}\n\n`)) } catch {}
       try { controller.close() } catch {}
       return
     }
@@ -4715,10 +4743,36 @@ async function agentChat({ cookie, body, stream, requestedModel, signal, errorRe
     }
     sawError = true
     // v5：流式路径只能同步判定额度，按缓存余额分流（真耗尽 vs 临时限额）。
-    const errBody = errCode === "insufficient_quota"
-      ? quotaFrameSync(cookie, error.message)
-      : { message: error.message, type: "upstream_error", code: errCode }
-    controller.enqueue(encoder.encode(`data: ${JSON.stringify({ error: errBody })}\n\n`))
+    // v1.0.7：流内错误帧必须携带数值 status（网关 namedStatusOf 据此识别，缺省会被当成 502 扫号），
+    // 429/503 通过 error.headers["retry-after"]（网关 withCarriedWait 原生读取）与 resets_in_seconds 精确告知休整时长。
+    let errBody
+    if (errCode === "insufficient_quota") {
+      const q = quotaFrameSync(cookie, error.message)
+      const retrySec = q.code === "insufficient_quota"
+        ? EXHAUSTED_REST_S
+        : (q.resets_at ? Math.max(15, q.resets_at - Math.ceil(Date.now() / 1000)) : 60)
+      errBody = { ...q, status: 429, headers: { "retry-after": String(retrySec) } }
+    } else if (isAuditError(error) || errCode === "content_filter") {
+      errBody = { message: error.message, type: "invalid_request_error", code: "content_filter", status: 400 }
+    } else if (isPermissionDenied(error)) {
+      const resetsAt = Math.ceil(Date.now() / 1000) + RISK_REST_S
+      errBody = {
+        message: `WPS 灵犀风控拒绝了这个账号（账号级限制）；该账号暂停使用 ${Math.round(RISK_REST_S / 3600)} 小时`,
+        type: "rate_limit_error", code: "rate_limit_error", status: 429,
+        resets_at: resetsAt, resets_in_seconds: RISK_REST_S,
+        headers: { "retry-after": String(RISK_REST_S) },
+      }
+    } else {
+      const st = chatErrorStatus(error)
+      const msg = st >= 500 && !/（HTTP\s*\d+）/.test(String(error.message)) ? `${error.message}（HTTP ${st}）` : String(error.message)
+      const extra = {}
+      if (st === 429 || st === 503) {
+        const ra = String(error?.retryAfter || (st === 429 ? "30" : "10"))
+        extra.headers = { "retry-after": ra }
+      }
+      errBody = { message: msg, type: st >= 500 ? "upstream_error" : "invalid_request_error", code: st >= 500 ? "upstream_error" : errCode, status: st, ...extra }
+    }
+    try { controller.enqueue(encoder.encode(`data: ${JSON.stringify({ error: errBody })}\n\n`)) } catch {}
     // v37：最终错误必须终止客户端流，不能让宿主在错误帧后继续无限等待。
     try { controller.close() } catch {}
   }
@@ -7115,12 +7169,12 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
               const cookie = accountCookie // v37：备用账号的错误只能记到当前实际执行账号
               // v4：账号级风控 → 429+resets_at(3h)+Retry-After（raccoon 官方同款），
               // 宿主长时间休整该账号并路由到其他账号，不再反复撞墙加重画像。
-              if (code === "PermissionDenied" || (status === 403 && /PermissionDenied|无权限/.test(String(message)))) {
+              if (code === "PermissionDenied" || (status === 403 && /PermissionDenied|40301|403000001/.test(String(message)))) {
                 const resetsAt = Math.ceil(Date.now() / 1000) + RISK_REST_S
                 markRisk(cookie) // v7.1：风控账号不再被其他请求选作备用账号
                 const said = `WPS 灵犀风控拒绝了这个账号（PermissionDenied/40301，账号级限制，重登无效）；该账号暂停使用 ${Math.round(RISK_REST_S / 3600)} 小时，期间自动路由到其他账号`
                 return new Response(
-                  JSON.stringify({ error: { message: said, type: "permission_error", code: "PermissionDenied", resets_at: resetsAt } }),
+                  JSON.stringify({ error: { message: said, type: "rate_limit_error", code: "rate_limit_error", status: 429, resets_at: resetsAt, resets_in_seconds: RISK_REST_S, headers: { "retry-after": String(RISK_REST_S) } } }),
                   { status: 429, headers: {
                     "Content-Type": "application/json",
                     "Retry-After": String(RISK_REST_S),
@@ -7190,12 +7244,20 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
                   } }
                 )
               }
-              const retryAfterHeader = Number(status) === 429
+              if (code === "content_filter" || Number(status) === 400 && code === "audit_blocked") {
+                return new Response(
+                  JSON.stringify({ error: { message, type: "invalid_request_error", code: "content_filter", status: 400 } }),
+                  { status: 400, headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": "kept" } }
+                )
+              }
+              const stNum = Number(status) || 502
+              const retryAfterHeader = stNum === 429
                 ? String(lastRetryAfterHint || "60")
-                : undefined
+                : (stNum === 503 ? String(lastRetryAfterHint || "10") : undefined)
+              const errType = stNum === 429 ? "rate_limit_error" : (stNum >= 500 ? "upstream_error" : "invalid_request_error")
               return new Response(
-                JSON.stringify({ error: { message, type: code === "insufficient_quota" ? "insufficient_quota" : code === "rate_limit_error" ? "rate_limit_error" : "upstream_error", code } }),
-                { status, headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": signInHeaderFor(status), ...(retryAfterHeader ? { "Retry-After": retryAfterHeader } : {}) } }
+                JSON.stringify({ error: { message: stNum >= 500 && !/（HTTP\s*\d+）/.test(String(message)) ? `${message}（HTTP ${stNum}）` : message, type: errType, code, status: stNum } }),
+                { status: stNum, headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": signInHeaderFor(stNum), ...(retryAfterHeader ? { "Retry-After": retryAfterHeader } : {}) } }
               )
             }
 
@@ -7551,6 +7613,12 @@ export const _internal = {
   normalizeUsage,
   LingxiTranslator,
   chatErrorStatus,
+  chatErrorCode,
+  isRisky,
+  markRisk,
+  riskProbeAt,
+  RISK_STATE_FILE,
+  loadRiskState,
   modelOf,
   fetchModelPlans,
   realContextForModel,
