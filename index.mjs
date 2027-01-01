@@ -99,21 +99,62 @@ const NPM = "@ai-sdk/openai-compatible"
 // v12：按 2026-12-10 实测的 data.models 快照刷新（14 个）。
 // 删掉已下线的 minimax_m3（上游回 400 InvalidArgument）、qwen3.8_max、deepseek-v4-flash-0731；
 // 补上 qwen4_max / GLM-5.4 / minimax_m4 / kimi-k3.1-pro / hy4 / hy4-flash。
+function estTokens(text) {
+  const s = String(text ?? "")
+  let n = 0
+  for (const ch of s) n += ch.codePointAt(0) >= 0x2e80 ? 1 : 0.25
+  return Math.max(1, Math.ceil(n))
+}
+
+function messageCharsText(content) {
+  if (typeof content === "string") return content
+  if (Array.isArray(content)) {
+    return content.map((p) => {
+      if (typeof p === "string") return p
+      if (p && typeof p.text === "string") return p.text
+      return p ? JSON.stringify(p) : ""
+    }).filter(Boolean).join("\n")
+  }
+  return content == null ? "" : (typeof content === "object" ? JSON.stringify(content) : String(content))
+}
+
+function estimatePromptTokens(payloadOrMessages) {
+  const messages = Array.isArray(payloadOrMessages)
+    ? payloadOrMessages
+    : Array.isArray(payloadOrMessages?.messages) ? payloadOrMessages.messages : []
+  const parts = []
+  for (const m of messages) {
+    if (!m || typeof m !== "object") continue
+    parts.push(messageCharsText(m.content))
+    if (m.tool_calls) parts.push(JSON.stringify(m.tool_calls))
+  }
+  if (!Array.isArray(payloadOrMessages) && payloadOrMessages?.tools) parts.push(JSON.stringify(payloadOrMessages.tools))
+  return Math.max(1, estTokens(parts.filter(Boolean).join("\n")))
+}
+
+function realContextForModel(idOrModel, explicit) {
+  const n = Number(explicit ?? idOrModel?.max_context_tokens ?? idOrModel?.context)
+  if (Number.isFinite(n) && n > 0) return n
+  const rawId = String(typeof idOrModel === "string" ? idOrModel : (idOrModel?.id || idOrModel?.key || "")).toLowerCase()
+  if (rawId.includes("glm-5")) return 200000
+  return 262144
+}
+
 const DEFAULT_MODELS = [
-  { id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash", context: 1048576, multiplier: "0.12x", reasoning: true, vision: true },
-  { id: "deepseek-v4-pro-0813", name: "DeepSeek V4 Pro", context: 1048576, multiplier: "0.40x", reasoning: true, vision: false },
-  { id: "qwen3.8_flash", name: "Qwen3.8-Flash", context: 1048576, multiplier: "0.08x", reasoning: true, vision: true },
-  { id: "qwen4_max", name: "Qwen4-Max", context: 1000000, multiplier: "0.65x", reasoning: true, vision: true },
-  { id: "mimo-v2.6-pro", name: "Xiaomi MiMo-V2.6 Pro", context: 1048576, multiplier: "0.10x", reasoning: false, vision: true },
-  { id: "GLM-5.4", name: "GLM-5.4", context: 1048576, multiplier: "0.75x", reasoning: true, vision: true },
-  { id: "GLM-5.3-Flash", name: "GLM-5.3-Flash", context: 1048576, multiplier: "0.11x", reasoning: true, vision: true },
-  { id: "GLM-5.3", name: "GLM-5.3", context: 1048576, multiplier: "0.75x", reasoning: true, vision: false },
-  { id: "minimax_m4", name: "MiniMax-M4", context: 1000000, multiplier: "0.32x", reasoning: true, vision: true },
+  { id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash", context: 262144, multiplier: "0.12x", reasoning: true, vision: true },
+  { id: "deepseek-v4-pro-0813", name: "DeepSeek V4 Pro", context: 262144, multiplier: "0.40x", reasoning: true, vision: false },
+  { id: "qwen3.8_flash", name: "Qwen3.8-Flash", context: 262144, multiplier: "0.08x", reasoning: true, vision: true },
+  { id: "qwen4_max", name: "Qwen4-Max", context: 262144, multiplier: "0.65x", reasoning: true, vision: true },
+  { id: "mimo-v2.6-pro", name: "Xiaomi MiMo-V2.6 Pro", context: 262144, multiplier: "0.10x", reasoning: false, vision: true },
+  { id: "GLM-5.4", name: "GLM-5.4", context: 200000, multiplier: "0.75x", reasoning: true, vision: true },
+  { id: "GLM-5.3-Flash", name: "GLM-5.3-Flash", context: 200000, multiplier: "0.11x", reasoning: true, vision: true },
+  { id: "GLM-5.3", name: "GLM-5.3", context: 200000, multiplier: "0.75x", reasoning: true, vision: false },
+  { id: "minimax_m4", name: "MiniMax-M4", context: 262144, multiplier: "0.32x", reasoning: true, vision: true },
   { id: "doubao_seed_2_1_pro_260628", name: "Doubao-Seed-2.1 Pro", context: 262144, multiplier: "0.50x", reasoning: true, vision: true },
-  { id: "kimi-k3", name: "Kimi-K3", context: 1048576, multiplier: "1.60x", reasoning: true, vision: true },
-  { id: "kimi-k3.1-pro", name: "Kimi-K3.1 Pro", context: 1048576, multiplier: "1.10x", reasoning: true, vision: true },
-  { id: "hy4", name: "Hy4", context: 1048576, multiplier: "0.40x", reasoning: false, vision: true },
-  { id: "hy4-flash", name: "Hy4-Flash", context: 1048576, multiplier: "0.04x", reasoning: false, vision: true },
+  { id: "kimi-k3", name: "Kimi-K3", context: 262144, multiplier: "1.60x", reasoning: true, vision: true },
+  { id: "kimi-k3.1-pro", name: "Kimi-K3.1 Pro", context: 262144, multiplier: "1.10x", reasoning: true, vision: true },
+  { id: "hy4", name: "Hy4", context: 262144, multiplier: "0.40x", reasoning: false, vision: true },
+  { id: "hy4-flash", name: "Hy4-Flash", context: 262144, multiplier: "0.04x", reasoning: false, vision: true },
 ]
 
 // 已知非模型 ID：目录、旧配置和聊天路由共用同一边界。
@@ -173,7 +214,7 @@ function modelOf(provider, m) {
     headers: {},
     options: {},
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
-    limit: { context: m.max_context_tokens || m.context || 1048576, output: m.max_new_tokens || 65536 },
+    limit: { context: realContextForModel(m, m.max_context_tokens || m.context), output: m.max_new_tokens || 65536 },
     capabilities: {
       temperature: true,
       reasoning: isReasoning,
@@ -3526,8 +3567,8 @@ function buildAgentBody(body, model) {
 // 这里统一成 magpie 认的形状，别把缓存命中丢掉。
 function normalizeUsage(usage) {
   if (!usage || typeof usage !== "object") return null
-  const prompt = Number(usage.prompt_tokens ?? 0) || 0
-  const completion = Number(usage.completion_tokens ?? 0) || 0
+  const prompt = Number(usage.prompt_tokens ?? usage.input_tokens ?? 0) || 0
+  const completion = Number(usage.completion_tokens ?? usage.output_tokens ?? 0) || 0
   const out = {
     prompt_tokens: prompt,
     completion_tokens: completion,
@@ -3537,7 +3578,7 @@ function normalizeUsage(usage) {
     // 和 magpie 其它插件一致：自己按 prompt + completion 算。
     total_tokens: prompt + completion,
   }
-  const cached = Number(usage.cached_tokens ?? usage.prompt_tokens_details?.cached_tokens ?? 0)
+  const cached = Number(usage.cached_tokens ?? usage.prompt_tokens_details?.cached_tokens ?? usage.input_tokens_details?.cached_tokens ?? 0)
   if (cached > 0) out.prompt_tokens_details = { cached_tokens: cached }
   const reasoning = Number(usage.reasoning_tokens ?? usage.completion_tokens_details?.reasoning_tokens ?? 0)
   if (reasoning > 0) out.completion_tokens_details = { reasoning_tokens: reasoning }
@@ -3545,8 +3586,10 @@ function normalizeUsage(usage) {
 }
 
 class LingxiTranslator {
-  constructor(model) {
+  constructor(model, options = {}) {
     this.model = model
+    this.promptEstimate = Math.max(1, Number(options.promptEstimate) || 1)
+    this.outputChars = 0
     this.created = Math.floor(Date.now() / 1000)
     this.id = `chatcmpl-lingxi-${this.created}`
     this.buffer = ""
@@ -3572,8 +3615,15 @@ class LingxiTranslator {
       choices: [{ index: 0, delta, finish_reason: null }],
     })
   }
-  usageFrame() {
-    return this.frame({ id: this.id, object: "chat.completion.chunk", created: this.created, model: this.model, choices: [], usage: this.usage })
+  nonZeroUsage() {
+    const prompt = Number(this.usage?.prompt_tokens) > 0 ? Number(this.usage.prompt_tokens) : this.promptEstimate
+    const completion = Number(this.usage?.completion_tokens) > 0
+      ? Number(this.usage.completion_tokens)
+      : Math.max(1, estTokens("x".repeat(Math.max(1, this.outputChars))))
+    return { ...(this.usage || {}), prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion }
+  }
+  usageFrame(usage = this.usage) {
+    return this.frame({ id: this.id, object: "chat.completion.chunk", created: this.created, model: this.model, choices: [], usage })
   }
   start(out) {
     if (this.started) return
@@ -3603,7 +3653,12 @@ class LingxiTranslator {
     if (this.finished) return out
     this.finished = true
     if (!this.sawFinish) throw new Error("灵犀上游流在完成事件之前结束（响应被截断）")
-    if (this.usage) out.push(this.usageFrame())
+    if (!this.usageReal || !this.usage || Number(this.usage.prompt_tokens) <= 0) {
+      this.usage = this.nonZeroUsage()
+      out.push(this.usageFrame(this.usage))
+    } else if (!out.some((f) => typeof f === "string" && f.includes('"usage":'))) {
+      out.push(this.usageFrame(this.usage))
+    }
     out.push("data: [DONE]\n\n")
     return out
   }
@@ -3643,16 +3698,26 @@ class LingxiTranslator {
       throw error
     }
     const usage = normalizeUsage(frame?.usage)
-    if (usage) this.usage = usage
+    if (usage) {
+      const hasPrompt = Number(usage.prompt_tokens) > 0
+      const hasCompletion = Number(usage.completion_tokens) > 0
+      if (hasPrompt) {
+        this.usage = { ...(this.usage || {}), ...usage }
+      } else if (hasCompletion) {
+        this.usage = { ...usage, prompt_tokens: Number(this.usage?.prompt_tokens) || 0, total_tokens: (Number(this.usage?.prompt_tokens) || 0) + usage.completion_tokens }
+      } else if (!this.usage) {
+        this.usage = { ...usage }
+      }
+    }
     // v7.5：上游每一帧都带 usage 对象，开头几帧是全零（实测抓帧证实）。
     // 全零也是 truthy，只看「有没有 usage 对象」会在 finish 处提前收尾，
     // 把尾帧的真用量丢掉。这里只认「真的有 token 数」的用量。
-    if (usage && ((usage.prompt_tokens || 0) > 0 || (usage.completion_tokens || 0) > 0)) this.usageReal = true
+    if (usage && (usage.prompt_tokens || 0) > 0) this.usageReal = true
     if (this.pendingClose) {
-      // 已发过 finish_reason，只等用量：到了就立刻收尾，正文一概不再接。
+      // 已发过 finish_reason，只等真实非零 prompt 用量：到了就立刻收尾，正文一概不再接。
       if (this.usageReal) {
         this.finished = true
-        out.push(this.usageFrame())
+        out.push(this.usageFrame(this.nonZeroUsage()))
         out.push("data: [DONE]\n\n")
       }
       return
@@ -3698,6 +3763,7 @@ class LingxiTranslator {
       const calls = Array.isArray(choice?.tool_calls) ? choice.tool_calls : []
       if (text || reasoning || calls.length) {
         this.emittedBody = true
+        this.outputChars += text.length + reasoning.length
         this.start(out)
         const delta = {}
         if (text) delta.content = text
@@ -3719,14 +3785,16 @@ class LingxiTranslator {
       if (reason) { this.sawFinish = true; this.finishReason = reason }
     }
     if (this.sawFinish && !this.finished && !this.pendingClose) {
+      const finishUsage = this.nonZeroUsage()
       out.push(this.frame({
         id: this.id, object: "chat.completion.chunk", created: this.created, model: this.model,
         choices: [{ index: 0, delta: {}, finish_reason: this.finishReason || "stop" }],
+        usage: finishUsage,
       }))
       if (this.usageReal) {
         // 用量已到手：立刻收尾，首包与尾包延迟都不变。
         this.finished = true
-        out.push(this.usageFrame())
+        out.push(this.usageFrame(finishUsage))
         out.push("data: [DONE]\n\n")
       } else {
         // v7.4：finish_reason 帧没带用量时，别急着发 [DONE]——有的上游把 usage
@@ -3751,7 +3819,7 @@ function foldFrames(frames) {
     try { value = JSON.parse(text) } catch { continue }
     if (value?.error) throw new Error(value.error.message || "灵犀上游错误")
     const normalized = normalizeUsage(value?.usage)
-    if (normalized) usage = normalized
+    if (normalized && (Number(normalized.prompt_tokens) > 0 || Number(normalized.completion_tokens) > 0 || !usage)) usage = normalized
     const choice = value?.choices?.[0]
     if (!choice) continue
     const delta = choice.delta || {}
@@ -3798,10 +3866,10 @@ function withResponseIdleTimeout(body, ms = CHAT_IDLE_TIMEOUT_MS) {
   }))
 }
 
-async function requestAgent(cookie, run, payload, signal, clientType) {
-  // v1.0.4：同一账号在途推理流串行许可（防上游高并发跨流拼接）。
+async function requestAgent(cookie, run, payload, signal, clientType, { background = false } = {}) {
+  if (background) await throttleChat(cookie, signal, TASK_CHAT_MIN_INTERVAL_MS)
+  // v1.0.4：同一账号在途推理流并发许可；锁内不再重复节流。
   const releasePermit = await acquireAccountStreamSlot(identityOf(cookie), signal)
-  await throttleChat(cookie, signal).catch((err) => { releasePermit(); throw err })
   const linked = linkedTimeoutSignal(signal, CHAT_HEADER_TIMEOUT_MS)
   let response
   try {
@@ -3855,7 +3923,8 @@ function chatErrorStatus(error) {
   // 不再按文案里的「登录/Cookie」字样误判（0.3.9 的 hint 会触发旧正则）。
   if (status === 401) return 401
   if (status === 403) return 403
-  if (status === 400 || status === 404 || status === 422) return 404
+  if (status === 404) return 404
+  if (status === 400 || status === 422) return 400
   if (status === 429) return 429
   return status >= 500 ? status : 502
 }
@@ -4251,7 +4320,8 @@ async function coworkWebChat({ cookie, base, body, stream, requestedModel, signa
 }
 
 // v4：同账号 chat 最小间隔节流，降低高频机器人画像（MAGPIE_LINGXI_CHAT_MIN_INTERVAL_MS，0 关闭）
-const CHAT_MIN_INTERVAL_MS = Math.max(0, Number(process.env.MAGPIE_LINGXI_CHAT_MIN_INTERVAL_MS ?? 1500) || 0)
+const CHAT_MIN_INTERVAL_MS = Math.max(0, Number(process.env.MAGPIE_LINGXI_CHAT_MIN_INTERVAL_MS ?? 0) || 0)
+const TASK_CHAT_MIN_INTERVAL_MS = Math.max(0, Number(process.env.MAGPIE_LINGXI_TASK_MIN_INTERVAL_MS ?? 1500) || 0)
 const lastChatAt = new Map()
 // ── v1.0.4 流隔离与串台防护（local patch: lingxi stream isolation & anti-crosstalk v1）──
 const STREAM_GUARD_LOG_FILE = join(STATE_DIR, "stream-guard.log")
@@ -4274,8 +4344,8 @@ function makeStreamPollutedError(reason) {
 }
 
 // 同一账号最多 N 条在途上游推理流（默认 1：灵犀上游在高并发同号流下会发生跨请求串流拼接）。
-const ACCOUNT_STREAM_MAX = Math.max(1, Number(process.env.MAGPIE_LINGXI_CHAT_MAX_CONCURRENCY ?? 1) || 1)
-const ACCOUNT_STREAM_QUEUE_TIMEOUT_MS = Math.max(10000, Number(process.env.MAGPIE_LINGXI_STREAM_QUEUE_TIMEOUT_MS ?? 120000) || 120000)
+const ACCOUNT_STREAM_MAX = Math.max(1, Number(process.env.MAGPIE_LINGXI_CHAT_MAX_CONCURRENCY ?? 4) || 4)
+const ACCOUNT_STREAM_QUEUE_TIMEOUT_MS = Math.max(100, Number(process.env.MAGPIE_LINGXI_STREAM_QUEUE_TIMEOUT_MS ?? 4000) || 4000)
 const accountStreamPools = new Map()
 function accountStreamPool(identity) {
   let st = accountStreamPools.get(identity)
@@ -4328,8 +4398,9 @@ async function acquireAccountStreamSlot(identity, signal) {
       const idx = st.queue.indexOf(item)
       if (idx >= 0) st.queue.splice(idx, 1)
       try { signal?.removeEventListener("abort", item.onAbort) } catch {}
-      const err = new Error("灵犀账号排队等待超时，请稍后重试")
-      err.status = 503
+      const err = new Error("灵犀账号并发已满，排队等待超时，请换号或稍后重试")
+      err.status = 429
+      err.retryAfter = "2"
       reject(err)
     }, ACCOUNT_STREAM_QUEUE_TIMEOUT_MS)
     st.queue.push(item)
@@ -4399,10 +4470,11 @@ function ensureRunSingleFlight(cookie, key, model, title, signal, extra, runExtr
 }
 const ensureRunInflight = new Map()
 
-async function throttleChat(cookie, signal) {
-  if (!CHAT_MIN_INTERVAL_MS) return
+async function throttleChat(cookie, signal, minIntervalMs = CHAT_MIN_INTERVAL_MS) {
+  const interval = Math.max(0, Number(minIntervalMs) || 0)
+  if (!interval) return
   const key = identityOf(cookie)
-  const wait = (lastChatAt.get(key) || 0) + CHAT_MIN_INTERVAL_MS - Date.now()
+  const wait = (lastChatAt.get(key) || 0) + interval - Date.now()
   lastChatAt.set(key, Date.now() + Math.max(0, wait))
   if (wait > 0) await sleep(wait)
   signal?.throwIfAborted()
@@ -4424,46 +4496,46 @@ async function agentChat({ cookie, body, stream, requestedModel, signal, errorRe
   })
   // 空 JSON、空 messages/input 不得触发补领、建 session/run 或任何可能计费的上游动作。
   if (!hasInput) return errorResponse("请求缺少非空 messages/input", 400, "invalid_request")
-  await throttleChat(cookie, signal)
+  // 交互聊天默认不节流（CHAT_MIN_INTERVAL_MS=0）；若显式配置间隔也只在取许可之前执行。
+  if (CHAT_MIN_INTERVAL_MS > 0) await throttleChat(cookie, signal, CHAT_MIN_INTERVAL_MS)
   // v7.3：本账号正在风控休整期内——直接换号，不再白打一次必被拒的上游请求。
   // （原来只有「额度耗尽」会换号，账号被风控时即使别的账号有额度也一直报 429。）
   if (!switched && isRisky(cookie)) {
     const alt = await pickUsableCookie(cookie, BASE, triedIdentities, currentAttemptId)
     if (alt) return agentChat({ cookie: alt, body, stream, requestedModel, signal, errorResponse: baseErrorResponse, clientType, sessionMode, switched: true, tried: triedIdentities, attemptId: currentAttemptId, guardRetry })
   }
-  // v5：已确认智点耗尽的账号不再建 session/run（省一次上游拒绝），先只领不花地补额度。
+  // 交互聊天主路径不再同步 await 补豆/查余额（避免多花数秒阻塞首字）：
+  // 仅在明确额度耗尽/已知余额为 0 时后台 fire-and-forget 补领，同时立即换号或快速回 429 给网关换号。
+  const scheduleBackgroundCreditRecovery = () => {
+    const id = identityOf(cookie)
+    if (Date.now() - (recoveryAt.get(id) || 0) < RECOVERY_COOLDOWN_MS) return
+    setRecoveryAttempt(id, Date.now())
+    void tryRecoverCredits(cookie, BASE).catch(() => {})
+  }
+  const fastQuota429 = (detail) => {
+    const q = quotaFrameSync(cookie, detail)
+    const retrySec = q.code === "insufficient_quota" ? EXHAUSTED_REST_S : 20
+    return new Response(JSON.stringify({ error: q }), {
+      status: 429,
+      headers: { "Content-Type": "application/json", "Retry-After": String(retrySec), "X-Magpie-Sign-In": "kept" },
+    })
+  }
   if (isExhausted(cookie)) {
-    // v6：刚签到/刚领任务、奖励还在入账路上——余额此刻必然读成 0，只给短休整。
     if (isPendingGrant(cookie)) {
       const nowBalance = peekBalance(cookie)
       if (nowBalance === null || nowBalance <= 0) return quotaRecoveredResponse("签到/任务奖励刚领取", 20)
     }
-    const rec = await tryRecoverCredits(cookie)
-    if (rec.bonus > 0) {
-      // v6：补到额度就短按住并放行重试——上游约 10 秒后才入账，此刻读余额仍是 0，
-      // 再判一次「真耗尽」会把刚补到的额度白白休整掉。
-      noteCreditsChanged(cookie, BASE, undefined, 20)
-      return quotaRecoveredResponse(rec.message, 20)
-    }
-    const balance = peekBalance(cookie) ?? (await cachedBalance(cookie))
-    if (!(balance > 0)) {
-      // v7：本账号确实没额度了——自动改用同供应商下还有额度的账号。
-      const alt = await pickUsableCookie(cookie, BASE, triedIdentities, currentAttemptId)
-      if (alt) return agentChat({ cookie: alt, body, stream, requestedModel, signal, errorResponse: baseErrorResponse, clientType, sessionMode, switched: true, tried: triedIdentities, attemptId: currentAttemptId, guardRetry })
-      return quotaResponse(cookie, BASE, "账号智点已耗尽")
-    }
+    scheduleBackgroundCreditRecovery()
+    const alt = await pickUsableCookie(cookie, BASE, triedIdentities, currentAttemptId)
+    if (alt) return agentChat({ cookie: alt, body, stream, requestedModel, signal, errorResponse: baseErrorResponse, clientType, sessionMode, switched: true, tried: triedIdentities, attemptId: currentAttemptId, guardRetry })
+    return fastQuota429("账号智点已耗尽")
   } else if (!switched) {
-    // v7：缓存余额已知为 0（上游还没拒过）——先只领不花地补一次，补不到就换号，
-    // 别白打一次上游。
     const known = peekBalance(cookie)
     if (known !== null && known <= 0 && !isPendingGrant(cookie)) {
-      const rec = await tryRecoverCredits(cookie)
-      if (rec.bonus > 0) {
-        noteCreditsChanged(cookie, BASE, undefined, 20)
-        return quotaRecoveredResponse(rec.message, 20)
-      }
+      scheduleBackgroundCreditRecovery()
       const alt = await pickUsableCookie(cookie, BASE, triedIdentities, currentAttemptId)
       if (alt) return agentChat({ cookie: alt, body, stream, requestedModel, signal, errorResponse: baseErrorResponse, clientType, sessionMode, switched: true, tried: triedIdentities, attemptId: currentAttemptId, guardRetry })
+      return fastQuota429("账号智点已耗尽（余额 0）")
     }
   }
   const { key, cache } = chatRunKey(cookie, requestedModel, clientType, sessionMode, requestBody)
@@ -4527,7 +4599,8 @@ async function agentChat({ cookie, body, stream, requestedModel, signal, errorRe
     }
   }
 
-  const translator = new LingxiTranslator(requestedModel)
+  const promptEstimate = estimatePromptTokens(payload)
+  const translator = new LingxiTranslator(requestedModel, { promptEstimate })
 
   if (!stream) {
     const frames = []
@@ -4543,6 +4616,7 @@ async function agentChat({ cookie, body, stream, requestedModel, signal, errorRe
       frames.push(...translator.push(decoder.decode()))
       frames.push(...translator.finish())
       const folded = foldFrames(frames)
+      folded.usage = translator.nonZeroUsage()
       folded.model = requestedModel
       noteSuccess(cookie, currentAttemptId)
       return new Response(JSON.stringify(folded), { headers: { "Content-Type": "application/json", "X-Magpie-Sign-In": "kept" } })
@@ -4812,7 +4886,7 @@ async function deleteGroupChat(cookie, base, channelId) {
 // 专家模式走网页端同款 aigc 平面：session_mode:"expert" 建会话 + with_expert:true 发对话。
 // 这是渲染层 `createSession(..., {session_mode:"expert"})` 的原样复刻，纯 HTTP。
 async function runExpertConversationViaAigc(cookie, base, text = TASK_TEXT) {
-  await throttleChat(cookie) // v27：任务对话与 chat 共用同账号最小间隔节流
+  await throttleChat(cookie, undefined, TASK_CHAT_MIN_INTERVAL_MS) // v27：后台任务保留最小间隔节流
   const headers = {
     Cookie: clientCookie(cookie),
     "Content-Type": "application/json",
@@ -5038,7 +5112,7 @@ function taskConversationResponseError(text) {
 async function runTaskConversation(cookie, base, { clientType, sessionMode, currentMode, text } = {}) {
   const gate = await checkPaidTaskAllowed(cookie, base || BASE)
   if (!gate.ok) return { ok: false, blocked: true, reason: gate.reason, detail: gate.note }
-  await throttleChat(cookie) // v27：任务对话与 chat 共用同账号最小间隔节流
+  await throttleChat(cookie, undefined, TASK_CHAT_MIN_INTERVAL_MS) // v27：后台任务保留最小间隔节流
   const model = await pickTaskModel(cookie, base)
   const body = {
     stream: false,
@@ -5067,13 +5141,13 @@ async function runTaskConversation(cookie, base, { clientType, sessionMode, curr
     await putExecutionStatus(cookie, base, run, "running")
     let response
     try {
-      response = await requestAgent(cookie, run, buildAgentBody(body, model), signal1, clientType)
+      response = await requestAgent(cookie, run, buildAgentBody(body, model), signal1, clientType, { background: true })
     } catch (error) {
       if (!looksLikeStaleRun(error.message)) throw error
       runs.delete(key)
       const signal2 = AbortSignal.timeout(120000) // local patch: 重试用全新超时信号
       run = await ensureRun(cookie, key, model, text || TASK_TEXT, signal2, sessionExtra, runExtra, false)
-      response = await requestAgent(cookie, run, buildAgentBody(body, model), signal2, clientType)
+      response = await requestAgent(cookie, run, buildAgentBody(body, model), signal2, clientType, { background: true })
     }
     const text2 = await response.text().catch(() => "")
     if (!response.ok) return { ok: false, sessionId: run.sessionId, detail: `HTTP ${response.status} ${text2.slice(0, 120)}` }
@@ -5238,7 +5312,7 @@ async function runGroupTaskConversation(cookie, base, { text } = {}) {
 
   const wsUrl = `${base.replace(/^http/, "ws")}/api/aioffice/v1/sessions/${sessionId}/completions/ws`
   const model = "plan_pro" // 群聊频道固定用 plan_pro（网页端一致）
-  await throttleChat(cookie) // v27：群聊 WS 也走同账号节流
+  await throttleChat(cookie, undefined, TASK_CHAT_MIN_INTERVAL_MS) // v27：群聊 WS 走任务节流
   let wsFailure = ""
   const opened = await new Promise((resolve) => {
     const ws = (groupWSFactory || ((u, o) => new WebSocket(u, o)))(wsUrl, { headers: { Cookie: clientCookie(cookie), "User-Agent": UA, Origin: base } })
@@ -5382,7 +5456,7 @@ async function runFreeSkillConversation(cookie, base = "https://lingxi.wps.cn", 
   const text = opts.text || SKILL_PROMPTS_V3[Math.floor(Math.random() * SKILL_PROMPTS_V3.length)]
   const H = { Cookie: __skillCookieV3(cookie), "Content-Type": "application/json", Accept: "application/json", "User-Agent": UA, Origin: base, Referer: `${base}/` }
   try {
-    await throttleChat(cookie).catch(() => {})
+    await throttleChat(cookie, undefined, TASK_CHAT_MIN_INTERVAL_MS).catch(() => {})
   } catch {}
   const s = await fetch(`${base}/api/aioffice/v1/cowork/sessions`, {
     method: "POST",
@@ -5828,13 +5902,13 @@ async function fetchModelPlans(cookie, base = BASE) {
     if (data.models && Array.isArray(data.models)) {
       for (const m of data.models) {
         if (!isChatModelId(m?.key)) continue
-        modelContextById.set(m.key, { context: m.max_context_tokens || 1048576, max_new_tokens: m.max_new_tokens })
+        modelContextById.set(m.key, { context: realContextForModel(m), max_new_tokens: m.max_new_tokens })
         list.push({
           id: m.key,
           name: m.name,
           desc: m.desc || m.intro || "",
           multiplier: m.multiplier || "",
-          context: m.max_context_tokens || 1048576,
+          context: realContextForModel(m),
           max_new_tokens: m.max_new_tokens,
           support_multimodal: m.support_multimodal,
           reasoning_efforts: m.reasoning_efforts || [],
@@ -7469,6 +7543,18 @@ export const _internal = {
   setCoworkWSFactory(fn) { coworkWSFactory = fn },
   sanitizeSchema,
   normalizeUsage,
+  LingxiTranslator,
+  chatErrorStatus,
+  modelOf,
+  fetchModelPlans,
+  realContextForModel,
+  acquireAccountStreamSlot,
+  accountStreamPool,
+  throttleChat,
+  ACCOUNT_STREAM_MAX,
+  ACCOUNT_STREAM_QUEUE_TIMEOUT_MS,
+  CHAT_MIN_INTERVAL_MS,
+  estTokens,
   filterTools,
   buildAgentBody,
   fitAgentBody,
