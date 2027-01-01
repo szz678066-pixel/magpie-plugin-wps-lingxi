@@ -136,25 +136,27 @@ function realContextForModel(idOrModel, explicit) {
   const n = Number(explicit ?? idOrModel?.max_context_tokens ?? idOrModel?.context)
   if (Number.isFinite(n) && n > 0) return n
   const rawId = String(typeof idOrModel === "string" ? idOrModel : (idOrModel?.id || idOrModel?.key || "")).toLowerCase()
-  if (rawId.includes("glm-5")) return 200000
+  if (rawId.includes("glm-5")) return 1048576
   return 262144
 }
 
 const DEFAULT_MODELS = [
-  { id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash", context: 262144, multiplier: "0.12x", reasoning: true, vision: true },
-  { id: "deepseek-v4-pro-0813", name: "DeepSeek V4 Pro", context: 262144, multiplier: "0.40x", reasoning: true, vision: false },
-  { id: "qwen3.8_flash", name: "Qwen3.8-Flash", context: 262144, multiplier: "0.08x", reasoning: true, vision: true },
-  { id: "qwen4_max", name: "Qwen4-Max", context: 262144, multiplier: "0.65x", reasoning: true, vision: true },
-  { id: "mimo-v2.6-pro", name: "Xiaomi MiMo-V2.6 Pro", context: 262144, multiplier: "0.10x", reasoning: false, vision: true },
-  { id: "GLM-5.4", name: "GLM-5.4", context: 200000, multiplier: "0.75x", reasoning: true, vision: true },
-  { id: "GLM-5.3-Flash", name: "GLM-5.3-Flash", context: 200000, multiplier: "0.11x", reasoning: true, vision: true },
-  { id: "GLM-5.3", name: "GLM-5.3", context: 200000, multiplier: "0.75x", reasoning: true, vision: false },
-  { id: "minimax_m4", name: "MiniMax-M4", context: 262144, multiplier: "0.32x", reasoning: true, vision: true },
-  { id: "doubao_seed_2_1_pro_260628", name: "Doubao-Seed-2.1 Pro", context: 262144, multiplier: "0.50x", reasoning: true, vision: true },
-  { id: "kimi-k3", name: "Kimi-K3", context: 262144, multiplier: "1.60x", reasoning: true, vision: true },
-  { id: "kimi-k3.1-pro", name: "Kimi-K3.1 Pro", context: 262144, multiplier: "1.10x", reasoning: true, vision: true },
-  { id: "hy4", name: "Hy4", context: 262144, multiplier: "0.40x", reasoning: false, vision: true },
-  { id: "hy4-flash", name: "Hy4-Flash", context: 262144, multiplier: "0.04x", reasoning: false, vision: true },
+  { id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash", context: 1048576, max_new_tokens: 393216, multiplier: "0.12x", reasoning: true, vision: true },
+  { id: "deepseek-v4.1-flash-1214", name: "DeepSeek V4.1 Flash 1214", context: 1048576, max_new_tokens: 393216, multiplier: "0.12x", reasoning: true, vision: true },
+  { id: "deepseek-v4-pro-0813", name: "DeepSeek V4 Pro", context: 1048576, max_new_tokens: 393216, multiplier: "0.40x", reasoning: true, vision: false },
+  { id: "qwen3.8_flash", name: "Qwen3.8-Flash", context: 1048576, max_new_tokens: 131072, multiplier: "0.08x", reasoning: true, vision: true },
+  { id: "qwen4_max", name: "Qwen4-Max", context: 1000000, max_new_tokens: 262144, multiplier: "0.65x", reasoning: true, vision: true },
+  { id: "mimo-v2.6-pro", name: "Xiaomi MiMo-V2.6 Pro", context: 1048576, max_new_tokens: 131072, multiplier: "0.10x", reasoning: false, vision: true },
+  { id: "GLM-5.4", name: "GLM-5.4", context: 1048576, max_new_tokens: 131072, multiplier: "0.75x", reasoning: true, vision: true },
+  { id: "GLM-5.3-Flash", name: "GLM-5.3-Flash", context: 1048576, max_new_tokens: 131072, multiplier: "0.11x", reasoning: true, vision: true },
+  { id: "GLM-5.3", name: "GLM-5.3", context: 1048576, max_new_tokens: 131072, multiplier: "0.75x", reasoning: true, vision: false },
+  { id: "minimax_m4", name: "MiniMax-M4", context: 1000000, max_new_tokens: 262144, multiplier: "0.32x", reasoning: true, vision: true },
+  { id: "doubao_seed_2_1_pro_260628", name: "Doubao-Seed-2.1 Pro", context: 1048576, max_new_tokens: 131072, multiplier: "0.50x", reasoning: true, vision: true },
+  { id: "kimi-k3", name: "Kimi-K3", context: 1048576, max_new_tokens: 1048576, multiplier: "1.60x", reasoning: true, vision: true },
+  { id: "kimi-k3.1-pro", name: "Kimi-K3.1 Pro", context: 1048576, max_new_tokens: 1048576, multiplier: "1.10x", reasoning: true, vision: true },
+  { id: "kimi-k3.2-flash", name: "Kimi-K3.2 Flash", context: 1048576, max_new_tokens: 1048576, multiplier: "0.30x", reasoning: true, vision: true },
+  { id: "hy4", name: "Hy4", context: 1048576, max_new_tokens: 65536, multiplier: "0.40x", reasoning: false, vision: true },
+  { id: "hy4-flash", name: "Hy4-Flash", context: 1048576, max_new_tokens: 65536, multiplier: "0.04x", reasoning: false, vision: true },
 ]
 
 // 已知非模型 ID：目录、旧配置和聊天路由共用同一边界。
@@ -193,7 +195,7 @@ function configModels() {
       {
         name: m.name,
         ...(rateOf(m.multiplier) ? { rate: rateOf(m.multiplier) } : {}),
-        limit: { context: m.context, output: 65536 },
+        limit: { context: m.context, output: m.max_new_tokens || 131072 },
         tool_call: true,
         ...(m.reasoning ? { reasoning: true, variants: variantsOf(m.reasoning_efforts) } : {}),
       },
@@ -214,7 +216,7 @@ function modelOf(provider, m) {
     headers: {},
     options: {},
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
-    limit: { context: realContextForModel(m, m.max_context_tokens || m.context), output: m.max_new_tokens || 65536 },
+    limit: { context: realContextForModel(m, m.max_context_tokens || m.context), output: m.max_new_tokens || 131072 },
     capabilities: {
       temperature: true,
       reasoning: isReasoning,
@@ -3539,7 +3541,11 @@ function buildAgentBody(body, model) {
     if (body.tool_choice != null) out.tool_choice = body.tool_choice
   }
   if (typeof body.temperature === "number") out.temperature = body.temperature
-  if (Number.isInteger(body.max_tokens) && body.max_tokens > 0) out.base_llm_arguments = { max_tokens: body.max_tokens }
+  const rawMt = Number.isInteger(body.max_tokens) && body.max_tokens > 0 ? body.max_tokens
+    : (Number.isInteger(body.max_completion_tokens) && body.max_completion_tokens > 0 ? body.max_completion_tokens : 0)
+  const mxMt = Number(modelContextById.get(model)?.max_new_tokens) || 0
+  const effMt = mxMt > 0 ? (rawMt > 0 ? Math.min(rawMt, mxMt) : 0) : rawMt
+  if (effMt > 0) out.base_llm_arguments = { max_tokens: effMt }
   const effort = typeof body.reasoning_effort === "string" ? body.reasoning_effort.trim() : ""
   if (effort) {
     out.reasoning_effort = effort
