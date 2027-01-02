@@ -6784,8 +6784,8 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
         } catch {}
         // checkin pacing v1: accounts that really go out to the vendor start 15-35s apart, never in one second
         await __checkinPace("wps-lingxi", options, (o) => !!(o?.forceTasks || o?.allowTaskActions || o?.bypassCooldown || o?.manual))
-        try {
           const base = resolveBase(auth)
+        try {
           // v19：本次尝试之前是否已知这个号领不到。必须在任何 noteClaimDenied 之前取，
           // 否则「第一次被拒」也会被当成「早就知道」，v12 的「任务没领到就开浏览器」就失效了。
           const blockedBefore = Boolean(claimBlockedInfo(cookie))
