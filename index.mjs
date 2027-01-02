@@ -10,6 +10,24 @@ import { homedir, tmpdir, userInfo } from "node:os"
 import { exec, execFileSync, spawn } from "node:child_process"
 import WebSocket from "ws"
 
+// check-in pacing (local patch 2027-01-02): the host's check-in loop puts no gap between accounts, so a
+// provider's accounts all reach the vendor in the same second. Space the starts of consecutive check-ins
+// of this provider by MIN + random(0..JITTER) ms. Manual presses (when marked) are not delayed.
+const __ckLastStart = globalThis.__ckPaceLast || (globalThis.__ckPaceLast = {});
+async function __checkinPace(key, opts, manualFn) {
+  try {
+    const isManual = (typeof manualFn === "function" && manualFn(opts)) || opts?.manual === true || opts?.force === true || opts?.soon === true;
+    if (isManual || process.env.MAGPIE_NO_CHECKIN_PACING === "1") return;
+    const MIN = Math.max(0, Number(process.env.MAGPIE_CHECKIN_PACE_MIN_MS) || 15000);
+    const JIT = Math.max(0, Number(process.env.MAGPIE_CHECKIN_PACE_JITTER_MS) || 20000);
+    const now = Date.now();
+    const prev = Number(__ckLastStart[key]) || 0;
+    const wait = Math.max(0, prev + MIN + Math.floor(Math.random() * (JIT + 1)) - now);
+    if (wait > 0) await new Promise((r) => setTimeout(r, Math.min(wait, 60000)));
+    __ckLastStart[key] = Date.now();
+  } catch {}
+}
+
 const PROVIDER = "wps-lingxi"
 // 主通路对齐桌面端（灵犀 1.3.31 安装包）：
 //   建会话 POST /api/aioffice/v1/cowork/sessions
@@ -6719,6 +6737,8 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
         const auth = await getAuth()
         const cookie = resolveCookie(auth)
         if (!cookie) return { outcome: "failed", message: "未配置 WPS Cookie，无法签到", signIn: "expired" }
+        const explicitManualOptIn = options?.forceTasks === true || options?.allowTaskActions === true || options?.bypassCooldown === true
+
         // local patch: v1.0.3 本地风控/领奖受限短路 —— 在任何 fetch（含 GET /tasks）之前拦截。
         // 仍处风控冷却或今日（北京日）已被 403 拒领的账号，直接本地返回 ineligible 灰点，0 次上游请求。
         try {
@@ -7461,24 +7481,6 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
 }
 
 
-// check-in pacing (local patch 2027-01-02): the host's check-in loop puts no gap between accounts, so a
-// provider's accounts all reach the vendor in the same second. Space the starts of consecutive check-ins
-// of this provider by MIN + random(0..JITTER) ms. Placed only where an upstream request is really about
-// to be sent (local cooldown / denial short-circuits never wait) and never on a manual press.
-const __ckLastStart = globalThis.__ckPaceLast || (globalThis.__ckPaceLast = {});
-async function __checkinPace(key, opts, manualFn) {
-  try {
-    const isManual = (typeof manualFn === "function" && manualFn(opts)) || opts?.manual === true || opts?.force === true || opts?.soon === true;
-    if (isManual || process.env.MAGPIE_NO_CHECKIN_PACING === "1") return;
-    const MIN = Math.max(0, Number(process.env.MAGPIE_CHECKIN_PACE_MIN_MS) || 15000);
-    const JIT = Math.max(0, Number(process.env.MAGPIE_CHECKIN_PACE_JITTER_MS) || 20000);
-    const now = Date.now();
-    const prev = Number(__ckLastStart[key]) || 0;
-    const wait = Math.max(0, prev + MIN + Math.floor(Math.random() * (JIT + 1)) - now);
-    if (wait > 0) await new Promise((r) => setTimeout(r, Math.min(wait, 60000)));
-    __ckLastStart[key] = Date.now();
-  } catch {}
-}
 
 export default WPSLingxiAuthPlugin
 
