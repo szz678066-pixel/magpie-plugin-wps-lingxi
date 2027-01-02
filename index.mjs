@@ -18,8 +18,9 @@ async function __checkinPace(key, opts, manualFn) {
   try {
     const isManual = (typeof manualFn === "function" && manualFn(opts)) || opts?.manual === true || opts?.force === true || opts?.soon === true;
     if (isManual || process.env.MAGPIE_NO_CHECKIN_PACING === "1") return;
-    const MIN = Math.max(0, Number(process.env.MAGPIE_CHECKIN_PACE_MIN_MS) || 15000);
-    const JIT = Math.max(0, Number(process.env.MAGPIE_CHECKIN_PACE_JITTER_MS) || 20000);
+    const __paceNum = (v, d) => { if (v === undefined || v === null || String(v).trim() === "") return d; const n = Number(v); return Number.isFinite(n) ? Math.max(0, n) : d; };
+    const MIN = __paceNum(process.env.MAGPIE_CHECKIN_PACE_MIN_MS, 15000);
+    const JIT = __paceNum(process.env.MAGPIE_CHECKIN_PACE_JITTER_MS, 20000);
     const now = Date.now();
     const prev = Number(__ckLastStart[key]) || 0;
     const wait = Math.max(0, prev + MIN + Math.floor(Math.random() * (JIT + 1)) - now);
