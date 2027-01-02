@@ -950,7 +950,7 @@ function agentHeaders(cookie, base, extra = {}) {
     "X-Request-Id": requestId(),
     ...(region ? { "X-Cc-Region": region } : {}),
     Referer: `${base}/`,
-    "User-Agent": UA,
+    "User-Agent": uaForAccount(cookie),
     ...extra,
   }
 }
@@ -4248,7 +4248,7 @@ async function coworkWebChat({ cookie, base, body, stream, requestedModel, signa
     try {
       const url = `${base.replace(/^http/, "ws")}${COWORK_WS_PATH}/${sessionId}/sandbox/completions/ws`
       ws = openCoworkSocket(url, {
-        headers: { Cookie: clientCookie(cookie), Origin: base, "User-Agent": UA },
+        headers: { Cookie: clientCookie(cookie), Origin: base, "User-Agent": uaForAccount(cookie) },
       })
     } catch (error) {
       finish(Object.assign(new Error(`cowork_web 连接失败：${error?.message || String(error)}`), { status: 502 }))
@@ -4943,7 +4943,7 @@ async function runExpertConversationViaAigc(cookie, base, text = TASK_TEXT) {
     "X-Cc-Version": "1",
     "X-Client-Type": "lingxi-web",
     "X-Cc-Entrance": "default",
-    "User-Agent": UA,
+    "User-Agent": uaForAccount(cookie),
     Referer: `${base}/`,
   }
   const session = await fetch(`${base}/api/aigc/v3/assistant/sessions`, {
@@ -5123,7 +5123,7 @@ async function putExecutionStatus(cookie, base, run, status) {
   if (status === "completed") body.terminal_reason = "completed"
   const response = await fetch(`${run.base || base}/api/public/v1/sessions/${run.sessionId}/execution_status`, {
     method: "PUT",
-    headers: { Cookie: clientCookie(cookie), "Content-Type": "application/json", "User-Agent": UA },
+    headers: { Cookie: clientCookie(cookie), "Content-Type": "application/json", "User-Agent": uaForAccount(cookie) },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(15000),
   })
@@ -5344,7 +5344,7 @@ async function runGroupTaskConversation(cookie, base, { text } = {}) {
     Cookie: clientCookie(cookie),
     "Content-Type": "application/json",
     Accept: "application/json, text/plain, */*",
-    "User-Agent": UA,
+    "User-Agent": uaForAccount(cookie),
     Origin: base,
     Referer: `${base}/advanced/chat`,
   }
@@ -5365,7 +5365,7 @@ async function runGroupTaskConversation(cookie, base, { text } = {}) {
   await throttleChat(cookie, undefined, TASK_CHAT_MIN_INTERVAL_MS) // v27：群聊 WS 走任务节流
   let wsFailure = ""
   const opened = await new Promise((resolve) => {
-    const ws = (groupWSFactory || ((u, o) => new WebSocket(u, o)))(wsUrl, { headers: { Cookie: clientCookie(cookie), "User-Agent": UA, Origin: base } })
+    const ws = (groupWSFactory || ((u, o) => new WebSocket(u, o)))(wsUrl, { headers: { Cookie: clientCookie(cookie), "User-Agent": uaForAccount(cookie), Origin: base } })
     let settled = false
     const finish = (value) => {
       if (settled) return
@@ -5504,7 +5504,7 @@ function __skillCookieV3(cookie) {
 }
 async function runFreeSkillConversation(cookie, base = "https://lingxi.wps.cn", opts = {}) {
   const text = opts.text || SKILL_PROMPTS_V3[Math.floor(Math.random() * SKILL_PROMPTS_V3.length)]
-  const H = { Cookie: __skillCookieV3(cookie), "Content-Type": "application/json", Accept: "application/json", "User-Agent": UA, Origin: base, Referer: `${base}/` }
+  const H = { Cookie: __skillCookieV3(cookie), "Content-Type": "application/json", Accept: "application/json", "User-Agent": uaForAccount(cookie), Origin: base, Referer: `${base}/` }
   try {
     await throttleChat(cookie, undefined, TASK_CHAT_MIN_INTERVAL_MS).catch(() => {})
   } catch {}
@@ -5532,7 +5532,7 @@ async function runFreeSkillConversation(cookie, base = "https://lingxi.wps.cn", 
     }
     const timer = setTimeout(() => finish(false, "timeout"), opts.fast ? 15000 : 75000)
     try {
-      ws = new Ctor(wsUrl, { headers: { Cookie: clientCookie(cookie), "User-Agent": UA, Origin: base } })
+      ws = new Ctor(wsUrl, { headers: { Cookie: clientCookie(cookie), "User-Agent": uaForAccount(cookie), Origin: base } })
     } catch (e) {
       finish(false, "ws ctor " + String(e?.message || e).slice(0, 60))
       return
@@ -6719,8 +6719,6 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
         const auth = await getAuth()
         const cookie = resolveCookie(auth)
         if (!cookie) return { outcome: "failed", message: "未配置 WPS Cookie，无法签到", signIn: "expired" }
-        const explicitManualOptIn = options?.forceTasks === true || options?.allowTaskActions === true || options?.bypassCooldown === true
-
         // local patch: v1.0.3 本地风控/领奖受限短路 —— 在任何 fetch（含 GET /tasks）之前拦截。
         // 仍处风控冷却或今日（北京日）已被 403 拒领的账号，直接本地返回 ineligible 灰点，0 次上游请求。
         try {
@@ -6764,6 +6762,8 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
               message: "该账号处于上游风控/权益受限保护期（避免反复请求加重风控），暂缓每日签到；成长任务继续按节流保护跳过" }, cookie)
           }
         } catch {}
+        // checkin pacing v1: accounts that really go out to the vendor start 15-35s apart, never in one second
+        await __checkinPace("wps-lingxi", options, (o) => !!(o?.forceTasks || o?.allowTaskActions || o?.bypassCooldown || o?.manual))
         try {
           const base = resolveBase(auth)
           // v19：本次尝试之前是否已知这个号领不到。必须在任何 noteClaimDenied 之前取，
@@ -7458,6 +7458,26 @@ export async function WPSLingxiAuthPlugin(input = {}, options = {}) {
     }
   }
   return plugin
+}
+
+
+// check-in pacing (local patch 2027-01-02): the host's check-in loop puts no gap between accounts, so a
+// provider's accounts all reach the vendor in the same second. Space the starts of consecutive check-ins
+// of this provider by MIN + random(0..JITTER) ms. Placed only where an upstream request is really about
+// to be sent (local cooldown / denial short-circuits never wait) and never on a manual press.
+const __ckLastStart = globalThis.__ckPaceLast || (globalThis.__ckPaceLast = {});
+async function __checkinPace(key, opts, manualFn) {
+  try {
+    const isManual = (typeof manualFn === "function" && manualFn(opts)) || opts?.manual === true || opts?.force === true || opts?.soon === true;
+    if (isManual || process.env.MAGPIE_NO_CHECKIN_PACING === "1") return;
+    const MIN = Math.max(0, Number(process.env.MAGPIE_CHECKIN_PACE_MIN_MS) || 15000);
+    const JIT = Math.max(0, Number(process.env.MAGPIE_CHECKIN_PACE_JITTER_MS) || 20000);
+    const now = Date.now();
+    const prev = Number(__ckLastStart[key]) || 0;
+    const wait = Math.max(0, prev + MIN + Math.floor(Math.random() * (JIT + 1)) - now);
+    if (wait > 0) await new Promise((r) => setTimeout(r, Math.min(wait, 60000)));
+    __ckLastStart[key] = Date.now();
+  } catch {}
 }
 
 export default WPSLingxiAuthPlugin
